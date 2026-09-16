@@ -82,6 +82,7 @@ SharePoint は使用しません。
 | 環境変数 | 既定値 | 説明 |
 |---|---|---|
 | `BREW_ENABLED` | `False` | 明示的に有効化するまで API は利用不可 |
+| `BREW_ALLOW_SHARED_AUTH_APP` | `False` | SPA と API が同じアプリの場合、そのアプリを Brew でも共用することを明示的に許可。Graph・SPA・API のクライアント ID がすべて一致する場合のみ共用可能 |
 | `BREW_PUBLIC_ORIGIN` | 空 | 公開画面の HTTPS オリジン（例 `https://mountain.example.com`）。パスを含めず、ブラウザのアクセス元と一致させる |
 | `BREW_GRAPH_CLIENT_ID` | 空 | Graph アプリケーション権限を付与するサーバー専用アプリのクライアント ID |
 | `BREW_GRAPH_CLIENT_SECRET` | 空 | 上記アプリのシークレット。SPA に渡さない |
@@ -105,6 +106,11 @@ SharePoint は使用しません。
 1. `AUTH_MODE=entra` と既存の `ENTRA_TENANT_ID`・API／SPA クライアント ID・API スコープを設定します。
    Brew 承認担当者も SPA/API の Enterprise Application にサインインできるよう割り当ててください。
    MOUNTAIN の利用者グループには追加する必要はありません。
+   通常はサーバー専用の Graph アプリを使います。既存の SPA/API 共通アプリを共用する場合は、
+   `BREW_ALLOW_SHARED_AUTH_APP=True` とし、`BREW_GRAPH_CLIENT_ID` に同じ ID を設定します。
+   共用アプリには TAP 発行などのアプリケーション権限が追加されるため、影響範囲を承認したうえで使用してください。
+   共用しても `BREW_GRAPH_CLIENT_SECRET` はサーバー内だけで管理し、公開設定・フロントエンドに渡してはいけません。
+   承認 API の委任スコープ・専用グループ・自己承認禁止は共用時も維持されます。
 2. 利用対象者と承認担当者をそれぞれの Brew グループに登録します。
    承認用 API のトークンには委任スコープ `access_as_user` が必要です。
    Entra の認証方法ポリシーで対象ユーザーの TAP と単回使用を有効化します。

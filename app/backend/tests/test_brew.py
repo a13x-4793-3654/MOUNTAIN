@@ -783,6 +783,7 @@ class RouteTests(FlowFixture, unittest.TestCase):
 class ConfigAndGatewayTests(unittest.TestCase):
     def test_default_disabled_and_required_configuration(self):
         self.assertFalse(Settings(_env_file=None).brew_enabled)
+        self.assertFalse(Settings(_env_file=None).brew_allow_shared_auth_app)
         self.assertEqual(configuration_errors(config()), [])
         for field, value in (("brew_secret_key", ""), ("brew_secret_key", "x" * 32),
                              ("brew_secret_key", base64.urlsafe_b64encode(b"x" * 32).decode()),
@@ -800,6 +801,28 @@ class ConfigAndGatewayTests(unittest.TestCase):
         self.assertTrue(configuration_errors(config(brew_approver_group_id=IDENTITY_GROUP)))
         self.assertTrue(configuration_errors(config(entra_group_admins=APPROVER_GROUP)))
         self.assertTrue(configuration_errors(config(entra_spa_client_id=CLIENT_ID)))
+
+    def test_shared_auth_app_requires_explicit_opt_in_and_matching_api(self):
+        self.assertEqual(configuration_errors(config(
+            entra_spa_client_id=CLIENT_ID, brew_allow_shared_auth_app=True,
+        )), [])
+        self.assertTrue(configuration_errors(config(
+            entra_spa_client_id=CLIENT_ID, brew_allow_shared_auth_app=True,
+            entra_api_client_id="77777777-7777-4777-8777-777777777777",
+        )))
+
+    def test_shared_auth_app_does_not_bypass_other_requirements(self):
+        for changes in (
+            {"brew_graph_client_secret": ""},
+            {"brew_secret_key": ""},
+            {"auth_mode": "dev"},
+            {"brew_approver_group_id": IDENTITY_GROUP},
+            {"entra_group_admins": APPROVER_GROUP},
+        ):
+            with self.subTest(changes=changes):
+                self.assertTrue(configuration_errors(config(
+                    entra_spa_client_id=CLIENT_ID, brew_allow_shared_auth_app=True, **changes,
+                )))
 
     def test_encryption_authenticates_ciphertext_and_separates_hmac_domains(self):
         secret = Secrets(config().brew_secret_key)

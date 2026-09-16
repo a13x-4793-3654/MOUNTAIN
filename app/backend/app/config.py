@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     entra_auto_provision: bool = True
     # Brew is independent of MOUNTAIN users, roles and login-group provisioning.
     brew_enabled: bool = False
+    brew_allow_shared_auth_app: bool = False
     brew_graph_client_id: str = ""
     brew_graph_client_secret: str = ""
     brew_secret_key: str = ""

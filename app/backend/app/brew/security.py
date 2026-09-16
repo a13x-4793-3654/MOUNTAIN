@@ -35,7 +35,12 @@ def configuration_errors(cfg: Settings) -> list[str]:
         errors.append("BREW_GRAPH_CLIENT_SECRET")
     if (cfg.entra_spa_client_id
             and cfg.brew_graph_client_id.casefold() == cfg.entra_spa_client_id.casefold()):
-        errors.append("BREW_GRAPH_CLIENT_ID must not be the login SPA")
+        if (not cfg.brew_allow_shared_auth_app
+                or cfg.brew_graph_client_id.casefold() != cfg.entra_api_client_id.casefold()):
+            errors.append(
+                "Sharing the login SPA requires BREW_ALLOW_SHARED_AUTH_APP "
+                "and matching ENTRA_API_CLIENT_ID"
+            )
     forbidden_approver_groups = {
         value.casefold() for value in (cfg.brew_identity_group_id, cfg.entra_group_users, cfg.entra_group_admins)
         if value
