@@ -114,14 +114,31 @@ SharePoint は使用しません。
 2. 利用対象者と承認担当者をそれぞれの Brew グループに登録します。
    承認用 API のトークンには委任スコープ `access_as_user` が必要です。
    Entra の認証方法ポリシーで対象ユーザーの TAP と単回使用を有効化します。
-3. サーバー専用 Graph アプリに `User.Read.All`、`GroupMember.Read.All`、
-   `UserAuthMethod-TAP.ReadWrite.All`、`Mail.Send` のアプリケーション権限を付与し、
-   管理者の同意を行います。メール送信は Exchange のアプリケーション RBAC 等で
-   `BREW_MAIL_FROM` のメールボックスに制限してください。
-   TAP 専用権限を使用できないテナントでは `UserAuthenticationMethod.ReadWrite.All` が
-   代替になりますが、すべての認証方法を変更できる広い権限です。
+3. Brew が使う Graph アプリに `User.Read.All`、`GroupMember.Read.All`、
+   **`UserAuthMethod-TAP.ReadWrite.All`** のアプリケーション権限を付与し、
+   管理者の同意を行います。TAP に限定した専用権限を推奨します。
+   すべての認証方法を変更できる `UserAuthenticationMethod.ReadWrite.All` を
+   Brew の通常の構成で追加する必要はありません。
    [Microsoft Graph の TAP 発行 API](https://learn.microsoft.com/graph/api/authentication-post-temporaryaccesspassmethods?view=graph-rest-1.0)
-   とテナントの対応状況を確認してください。
+   を参照してください。**共用アプリの既存の業務・カレンダー用の委任権限は変更しません。**
+
+   メール送信は Entra の Graph アプリケーション権限 `Mail.Send` ではなく、
+   **Exchange Online Application RBAC の `Application Mail.Send`** を使用します。
+   Exchange に対象アプリのサービスプリンシパルを登録し、`BREW_MAIL_FROM` の送信元メールボックス
+   **1 件だけ**に一致する受信者スコープを作成して、そのスコープでロールを割り当てます。
+   スコープはメールアドレスの広いパターンではなく、対象メールボックスの不変な
+   `ExternalDirectoryObjectId` による完全一致などで指定します。
+   手順は [Exchange Online の Application RBAC](https://learn.microsoft.com/exchange/permissions-exo/application-rbac)
+   を参照してください。
+
+   **Entra の権限と Exchange Application RBAC の権限は加算されます。**
+   スコープなしの Entra Graph アプリケーション権限 `Mail.Send` と上記のスコープ付き RBAC を
+   併用しても、既存の広い送信権限は制限されません。送信元限定の構成では、スコープなしの
+   `Mail.Send` を付与しないでください。共用アプリに既に存在する場合は、他の機能への影響を確認し、
+   管理者の明示的な承認のもとで権限を見直すか、Brew 用アプリを分離します。
+   `Test-ServicePrincipalAuthorization` で送信元が許可され、対象外メールボックスが
+   スコープ外であることを確認します。このテストは Entra 側の追加権限を検証しないため、
+   スコープなしの `Mail.Send` や他の広い送信許可が残っていないことも別途確認してください。
 4. Brew 設定値を用意して `BREW_ENABLED=True` にし、API を再起動します。
    既存 DB ボリュームでも起動時に Brew の専用テーブルを冪等に作成します。
    DB 接続ユーザーにはテーブル作成・変更（CREATE / ALTER）権限が必要です。
