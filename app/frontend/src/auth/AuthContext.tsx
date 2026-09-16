@@ -84,6 +84,7 @@ function AuthErrorScreen({ onRetry }: { onRetry: () => void }) {
           画面を再読み込み
         </Button>
       </div>
+      <a href="/brew">パスワード再発行サポート（Brew）</a>
     </div>
   );
 }

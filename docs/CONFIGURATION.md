@@ -12,6 +12,7 @@ MOUNTAIN 配下の各コンポーネントで使用する設定値を一覧化�
 - [MOUNTAIN アプリ（app/）](#mountain-アプリapp)
   - [データベース / CORS](#データベース--cors)
   - [認証（Entra ID）](#認証entra-id)
+  - [Brew（サインイン復旧サポート）](#brewサインイン復旧サポート)
   - [SIP / WebRTC ソフトフォン](#sip--webrtc-ソフトフォン)
   - [capis 連携（FreePBX 自作 API）](#capis-連携freepbx-自作-api)
   - [CTI ドライバ](#cti-ドライバ)
@@ -59,6 +60,95 @@ MOUNTAIN 配下の各コンポーネントで使用する設定値を一覧化�
 | `DEV_USER_ID` | `00000000-...-000000000001` | `dev` モードで操作者として扱う既定ユーザー |
 
 > `AUTH_MODE=dev` は**認証を行いません**。検証環境以外では必ず `entra` にしてください。
+
+### Brew（サインイン復旧サポート）
+
+Vodka の Brew の申請・承認フローを MOUNTAIN に移した機能です。
+通常のパスワードを直接再設定するのではなく、Entra の **Temporary Access Pass（TAP）** を
+単回使用で発行し、サインインと認証方法の再登録を支援します。
+
+**アクセスは MOUNTAIN の RBAC から独立しています。**
+
+| 画面 | アクセス条件 |
+|---|---|
+| `/brew` | ログイン不要。申請時に UPN・姓・名を照合し、Brew 利用対象グループと有効な Entra アカウントであることを確認 |
+| `/brew/approvals` | Entra ID のサインインと Brew 承認グループ所属のみ。MOUNTAIN の利用権限・管理者権限・利用者レコードは不要 |
+
+申請者は登録済みのメールアドレス／電話番号に届く確認コードを入力します。
+新しい宛先の自由入力はできません。承認後の TAP は本人確認したブラウザの Cookie に紐づけて
+表示し、申請番号だけでは取得できません。申請・承認・暗号化した TAP は PostgreSQL に保存し、
+SharePoint は使用しません。
+
+| 環境変数 | 既定値 | 説明 |
+|---|---|---|
+| `BREW_ENABLED` | `False` | 明示的に有効化するまで API は利用不可 |
+| `BREW_PUBLIC_ORIGIN` | 空 | 公開画面の HTTPS オリジン（例 `https://mountain.example.com`）。パスを含めず、ブラウザのアクセス元と一致させる |
+| `BREW_GRAPH_CLIENT_ID` | 空 | Graph アプリケーション権限を付与するサーバー専用アプリのクライアント ID |
+| `BREW_GRAPH_CLIENT_SECRET` | 空 | 上記アプリのシークレット。SPA に渡さない |
+| `BREW_SECRET_KEY` | 空 | Brew 専用の暗号化・検証用秘密鍵。ランダムな 32 バイトを URL-safe Base64 で表現（末尾の `=` を含む）。Vault 管理し、変更時は既存セッション・暗号化データが利用不可になる点に注意 |
+| `BREW_IDENTITY_GROUP_ID` | 空 | TAP の発行対象者の Entra グループ。MOUNTAIN の利用者グループとは独立 |
+| `BREW_APPROVER_GROUP_ID` | 空 | Brew 承認担当者の Entra グループ。MOUNTAIN 管理者にも自動的には承認権限を与えない |
+| `BREW_MAIL_FROM` | 空 | 確認コードと申請／発行通知を送るメールボックスの UPN または ID |
+| `BREW_TAP_MINUTES` | `10` | TAP の有効期間（分）。Entra の TAP ポリシーの範囲内に設定 |
+| `BREW_FREEPBX_API_URL` | 空 | 電話通知を使う場合の `brew_tap_api.php` の HTTPS URL |
+| `BREW_FREEPBX_API_KEY` | 空 | ALPS 側 `BREW_TAP_API_SECRET_KEY` と一致させる |
+| `BREW_FREEPBX_PREFIX` | 空 | 電話番号の前に付ける PBX の外線プレフィックス |
+| `BREW_FREEPBX_DEFAULT_CALLER_ID` | `Brew` | 確認コードの音声通知の発信者表示 |
+| `BREW_FREEPBX_VERIFY_TLS` | `True` | PBX の TLS 証明書を検証する。本番では有効にする |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Uvicorn が転送ヘッダーを信頼するプロキシの IP/CIDR（カンマ区切り）。実際の nginx／前段プロキシだけを指定する |
+
+**導入手順**
+
+秘密鍵は例えば `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
+で生成できます。出力を安全に保管し、ログ・Git・フロントエンドには含めないでください。
+
+1. `AUTH_MODE=entra` と既存の `ENTRA_TENANT_ID`・API／SPA クライアント ID・API スコープを設定します。
+   Brew 承認担当者も SPA/API の Enterprise Application にサインインできるよう割り当ててください。
+   MOUNTAIN の利用者グループには追加する必要はありません。
+2. 利用対象者と承認担当者をそれぞれの Brew グループに登録します。
+   承認用 API のトークンには委任スコープ `access_as_user` が必要です。
+   Entra の認証方法ポリシーで対象ユーザーの TAP と単回使用を有効化します。
+3. サーバー専用 Graph アプリに `User.Read.All`、`GroupMember.Read.All`、
+   `UserAuthMethod-TAP.ReadWrite.All`、`Mail.Send` のアプリケーション権限を付与し、
+   管理者の同意を行います。メール送信は Exchange のアプリケーション RBAC 等で
+   `BREW_MAIL_FROM` のメールボックスに制限してください。
+   TAP 専用権限を使用できないテナントでは `UserAuthenticationMethod.ReadWrite.All` が
+   代替になりますが、すべての認証方法を変更できる広い権限です。
+   [Microsoft Graph の TAP 発行 API](https://learn.microsoft.com/graph/api/authentication-post-temporaryaccesspassmethods?view=graph-rest-1.0)
+   とテナントの対応状況を確認してください。
+4. Brew 設定値を用意して `BREW_ENABLED=True` にし、API を再起動します。
+   既存 DB ボリュームでも起動時に Brew の専用テーブルを冪等に作成します。
+   DB 接続ユーザーにはテーブル作成・変更（CREATE / ALTER）権限が必要です。
+   業務の初期データ投入とは独立しています。
+5. リバースプロキシ／Entra Application Proxy の手前で `/brew` と公開の `/api/brew/*`
+   に事前サインインを要求しない構成にします。**業務 API や承認 API の認証は外さないでください。**
+   Cookie は Secure・HttpOnly・SameSite=Strict で、書き込み時はオリジンと専用ヘッダーを検証します。
+   HTTPS が必須です。`FORWARDED_ALLOW_IPS` に実際の nginx／前段プロキシの IP/CIDR を設定し、
+   インターネットから API コンテナへの直接接続を許可しないでください。`*` は指定しません。
+   この設定がないと nginx の IP を全申請者が共有し、IP 単位の回数制限に達しやすくなります。
+6. 電話通知を使う場合は既存 ALPS の Brew API と dialplan を設定します。
+   電話で読み上げるのは **6 桁の本人確認コードだけ**です。英数字の TAP はブラウザで受け取ります。
+
+**運用・移行上の注意**
+
+- 本人確認セッションは 15 分、OTP は最長 10 分（セッションの残り時間を上限）、
+  OTP 誤入力は 1 申請につき最大 5 回、送信は 1 申請につき最大 3 回です。
+  再送信は最低 60 秒あけてください。承認申請は開始から 24 時間以内に処理してください。
+- 最初の試行から 1 時間の永続的な回数制限も適用します。IP 単位は開始 20・送信 10・
+  コード照合 30・セッション終了 30 回、アカウント単位は開始 5・送信 5・コード照合 10 回です。
+  Cookie の削除や API の再起動でもこれらの制限は解除されません。
+- 誤入力上限では **Brew の申請だけをロック**します。旧 Brew のような Entra アカウントの
+  自動停止・グループからの自動除外は行いません。身に覚えのない通知は IT 管理者に連絡し、
+  アカウント停止やセッション失効は管理者が判断してください。旧 Vodka のアカウント保護リンクも移行しません。
+- 承認者は自己承認できません。発行結果が不明な通信障害などでは再発行せず、
+  Entra 上の TAP と監査記録を管理者が確認してください。
+- 期限切れの確認コード・TAP・送信先一覧は削除します。監査用には最小限の申請者情報
+  （Entra ID・UPN・表示名）を暗号化して保持し、マスクした確認先・承認／却下結果・理由・
+  担当者・判断日時も残します。承認画面は対応待ちを古い順に優先し、履歴を含めて最大 100 件を表示します。
+- 申請番号や承認一覧に TAP は含めません。ブラウザの Cookie を消すと元の申請を受け取れなくなるため、
+  申請後は同じブラウザを使用してください。「最初の画面に戻る」はセッションの終了であり、承認済み TAP の失効操作ではありません。
+- 旧 SharePoint の申請履歴・保留中申請を自動移行する機能はありません。切り替え前に旧申請を処理するか、
+  対象者に MOUNTAIN からの再申請を案内してください。Vodka 側の旧機能の停止は別途行ってください。
 
 ### SIP / WebRTC ソフトフォン
 

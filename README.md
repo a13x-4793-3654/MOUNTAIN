@@ -47,6 +47,7 @@ MOUNTAIN/
 | --- | --- | :---: |
 | — | **業務アプリ本体**（契約・名義・口座・請求・訴訟の画面と API） | ✅ 実装済み |
 | **ALPS** | 企業情報・電話番号の管理。FreePBX に着信した番号を照会し、Teams へ着信カードを送信 | ✅ 実装済み |
+| **Brew** | ログイン不要のサインイン復旧申請・本人確認・専用承認グループによる TAP 発行 | ✅ 実装済み |
 | ASAMA | 契約名義（住所・生年月日・性別）の管理 | 設計のみ |
 | HODAKA | 銀行口座・クレジットカードの管理 | 設計のみ |
 | ENA | 請求・支払の管理 | 設計のみ |
@@ -82,6 +83,12 @@ MOUNTAIN/
 - **機微情報の保護** — 口座番号・カード番号は暗号化して保存し、
   権限 `action.sensitive.reveal` の保持者のみ復号表示
 - **RBAC** — ロール・権限・画面単位のアクセス制御
+- **Brew（パスワード再発行サポート）** — ログイン画面から `/brew` へ移動。
+  登録済み連絡先の確認コードと承認を経て、一度だけ使える Entra TAP を発行します。
+  申請画面はログイン不要、承認画面 `/brew/approvals` は Brew 専用 Entra グループで制御し、
+  どちらも MOUNTAIN の利用権限・ユーザー登録を必要としません。
+  申請は PostgreSQL に保存し、Vodka／SharePoint には依存しません。
+  **既定は無効**です。有効化には [Brew の設定](docs/CONFIGURATION.md#brewサインイン復旧サポート) が必要です。
 - **CTI 連携** — 在席状況、留守電、通話録音、内線照会（ALPS の CTI API を利用）。
   ブラウザ内ソフトフォン（SIP over WebSocket）にも対応
 - **入力補助** — 郵便番号→住所、銀行・支店検索、法人番号→企業情報の自動入力
@@ -119,7 +126,7 @@ FreePBX / Asterisk 上で動作する CTI 連携コンポーネント群です�
 | --- | --- |
 | `agi-bin/alps.py` | **DenyCall Checker** — 着信時に顧客情報 API を照会し、着信拒否判定と音声応答を行う AGI スクリプト。判定結果を Teams へ Adaptive Card で通知します |
 | `var_www_html/cti_apis/capis_api.php` | **CTI API** — 内線プレゼンス変更、留守電の一覧・再生・削除、通話録音の一覧・再生、アナウンスの登録・取得・削除 |
-| `var_www_html/cti_apis/brew_tap_api.php` | **Brew TAP API** — 一時アクセスパス (OTP) を音声で案内するコールを AMI 経由で発信 |
+| `var_www_html/cti_apis/brew_tap_api.php` | **Brew 確認コード API** — 本人確認用 OTP の音声案内を AMI 経由で発信（TAP 本体は配信しません） |
 
 ### 着信拒否判定の流れ
 

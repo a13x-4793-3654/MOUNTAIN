@@ -30,6 +30,21 @@ class Settings(BaseSettings):
     # 初回サインイン時に未登録ユーザーを自動登録するか（既定 True）。
     # Azure 側で「割り当て必須」にしておけば、割り当てた人だけがサインインできる。
     entra_auto_provision: bool = True
+    # Brew is independent of MOUNTAIN users, roles and login-group provisioning.
+    brew_enabled: bool = False
+    brew_graph_client_id: str = ""
+    brew_graph_client_secret: str = ""
+    brew_secret_key: str = ""
+    brew_identity_group_id: str = ""
+    brew_approver_group_id: str = ""
+    brew_mail_from: str = ""
+    brew_public_origin: str = ""
+    brew_freepbx_api_url: str = ""
+    brew_freepbx_api_key: str = ""
+    brew_freepbx_prefix: str = ""
+    brew_freepbx_default_caller_id: str = "Brew"
+    brew_freepbx_verify_tls: bool = True
+    brew_tap_minutes: int = 10
     # dev モードで操作者として扱う既定ユーザー（seedの管理者）。
     dev_user_id: str = "00000000-0000-0000-0000-000000000001"
 

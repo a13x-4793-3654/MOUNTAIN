@@ -25,8 +25,20 @@ import DocMerge from "./pages/DocMerge";
 import DocGenerated from "./pages/DocGenerated";
 import Household from "./pages/Household";
 import Admin from "./pages/Admin";
+import BrewSupport from "./pages/BrewSupport";
+import BrewApprovals from "./pages/BrewApprovals";
 
 export default function App() {
+  return (
+    <Routes>
+      <Route path="/brew" element={<BrewSupport />} />
+      <Route path="/brew/approvals" element={<BrewApprovals />} />
+      <Route path="/*" element={<ProtectedApp />} />
+    </Routes>
+  );
+}
+
+function ProtectedApp() {
   return (
     <AuthGate>
       <Layout>

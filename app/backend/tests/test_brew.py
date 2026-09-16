@@ -1,0 +1,1034 @@
+"""Run: python -m unittest discover -s tests -p test_brew.py -v
+
+Optional BREW_TEST_DATABASE_URL enables PostgreSQL concurrency tests in a uniquely
+named disposable schema. All Microsoft and PBX interactions remain mocked.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import json
+import os
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from unittest.mock import patch
+from uuid import uuid4
+
+os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+
+import httpx
+from cryptography.fernet import InvalidToken
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, insert, select, text, update
+from sqlalchemy.pool import StaticPool
+
+from app.brew import routes
+from app.brew.gateway import Gateway, ProviderError
+from app.brew.schema import HISTORY_COLUMNS, audit, ensure_brew_schema, metadata, rates, workflows
+from app.brew.security import COOKIE_NAME, SECURITY_HEADERS, Secrets, configuration_errors
+from app.brew.service import BrewService, registered_contacts, utcnow
+from app.config import Settings
+
+TENANT = "11111111-1111-4111-8111-111111111111"
+APPLICANT = "22222222-2222-4222-8222-222222222222"
+APPROVER = "33333333-3333-4333-8333-333333333333"
+IDENTITY_GROUP = "44444444-4444-4444-8444-444444444444"
+APPROVER_GROUP = "55555555-5555-4555-8555-555555555555"
+CLIENT_ID = "66666666-6666-4666-8666-666666666666"
+ORIGIN = "https://recovery.example.test"
+ACTOR = {"oid": APPROVER, "name": "Recovery Approver", "upn": "approver@example.test"}
+PROFILE = {"id": APPLICANT, "displayName": "Test Applicant", "givenName": "Test", "surname": "Applicant",
+           "userPrincipalName": "applicant@example.test", "mail": "registered@example.test",
+           "otherMails": ["backup@example.test"], "mobilePhone": "+81 90 1234 5678",
+           "businessPhones": [], "accountEnabled": True}
+TAP = "aB9-+Zx!pass"
+
+
+def config(**changes):
+    values = dict(brew_enabled=True, auth_mode="entra", entra_tenant_id=TENANT,
+                  entra_api_client_id=CLIENT_ID, brew_graph_client_id=CLIENT_ID,
+                  brew_graph_client_secret="test-graph-credential-not-live",
+                  brew_secret_key=base64.urlsafe_b64encode(bytes(range(32))).decode(),
+                  brew_identity_group_id=IDENTITY_GROUP, brew_approver_group_id=APPROVER_GROUP,
+                  brew_mail_from="sender@example.test", brew_public_origin=ORIGIN,
+                  database_url="sqlite+pysqlite:///:memory:")
+    values.update(changes)
+    return Settings(_env_file=None, **values)
+
+
+class FakeGateway:
+    def __init__(self):
+        self.person = copy.deepcopy(PROFILE)
+        self.member_allowed = True
+        self.otp_calls = []
+        self.mail_calls = []
+        self.tap_calls = 0
+        self.member_calls = []
+        self.fail_otp = False
+        self.fail_mail = False
+        self.fail_tap = False
+
+    def profile(self, identity):
+        return copy.deepcopy(self.person)
+
+    def member(self, oid, group):
+        self.member_calls.append((oid, group))
+        return self.member_allowed
+
+    def otp(self, contact, code, expiry):
+        self.otp_calls.append((copy.deepcopy(contact), code, expiry))
+        if self.fail_otp:
+            raise ProviderError("mock_delivery")
+
+    def mail(self, recipients, subject, body):
+        self.mail_calls.append((recipients, subject, body))
+        if self.fail_mail:
+            raise ProviderError("mock_mail")
+
+    def create_tap(self, oid):
+        self.tap_calls += 1
+        if self.fail_tap:
+            raise ProviderError("graph_tap")
+        return TAP, utcnow() + timedelta(minutes=10)
+
+
+class FlowFixture:
+    def setUp(self):
+        self.cfg = config()
+        self.engine = create_engine("sqlite+pysqlite:///:memory:", poolclass=StaticPool,
+                                    connect_args={"check_same_thread": False})
+        metadata.create_all(self.engine)
+        self.gateway = FakeGateway()
+        self.service = BrewService(self.engine, self.cfg, self.gateway)
+        self.ip = "192.0.2.10"
+
+    def tearDown(self):
+        self.engine.dispose()
+
+    def start(self):
+        result, token = self.service.start(None, self.ip, "applicant@example.test", "Test", "Applicant")
+        return result, token
+
+    def pending(self):
+        result, token = self.start()
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        result = self.service.verify(token, self.ip, self.gateway.otp_calls[-1][1])
+        self.assertEqual(result["stage"], "pending")
+        return result["request_id"], token
+
+    def row(self, request_id=None):
+        with self.engine.begin() as cn:
+            stmt = select(workflows)
+            if request_id:
+                stmt = stmt.where(workflows.c.id == request_id)
+            return dict(cn.execute(stmt).mappings().one())
+
+    def change(self, **values):
+        with self.engine.begin() as cn:
+            cn.execute(update(workflows).values(**values))
+
+    def elapse_send_cooldown(self):
+        past = utcnow() - timedelta(seconds=61)
+        with self.engine.begin() as cn:
+            cn.execute(update(workflows).values(last_sent_at=past))
+            cn.execute(update(rates).where(rates.c.key.like("cooldown:send:%")).values(window_start=past))
+
+
+class FlowTests(FlowFixture, unittest.TestCase):
+    def test_approval_queue_prioritizes_oldest_pending_over_recent_history(self):
+        request_id, _ = self.pending()
+        template = self.row(request_id)
+        oldest = utcnow() - timedelta(minutes=10)
+        with self.engine.begin() as cn:
+            cn.execute(update(workflows).where(workflows.c.id == request_id).values(verified_at=oldest))
+            for index in range(105):
+                entry = {
+                    **template, "id": str(uuid4()), "session_hash": None,
+                    "active_account_key": None, "active_target_key": None,
+                    "verified_at": oldest + timedelta(seconds=index + 1),
+                    "stage": "rejected", "decision_outcome": "rejected",
+                }
+                cn.execute(insert(workflows).values(**entry))
+        items = self.service.approvals()["items"]
+        self.assertEqual(len(items), 100)
+        self.assertEqual(items[0]["request_id"], request_id)
+        self.assertEqual(items[0]["stage"], "pending")
+        with self.engine.begin() as cn:
+            cn.execute(update(workflows).values(stage="pending", decision_outcome=None))
+        self.assertEqual(self.service.approvals()["items"][0]["request_id"], request_id)
+
+    def test_complete_session_bound_flow_and_encrypted_storage(self):
+        request_id, token = self.pending()
+        before = self.row()
+        self.assertNotEqual(before["session_hash"], token)
+        self.assertIsNone(before["otp_hash"])
+        self.assertNotIn(b"registered@example.test", before["profile_enc"])
+        approval = self.service.decision(request_id, "approve", "", ACTOR)
+        self.assertEqual(approval["stage"], "approved")
+        self.assertNotIn("tap", approval)
+        result = self.service.session(token)
+        self.assertEqual(result["tap"], TAP)
+        self.assertNotIn(TAP.encode(), self.row()["tap_enc"])
+        self.assertEqual(self.service.session(request_id), {"stage": "start"})
+        self.assertEqual(self.service.session("other-browser-" * 3), {"stage": "start"})
+        self.assertNotIn(TAP, json.dumps(self.service.approvals(), default=str))
+        self.assertEqual(self.gateway.tap_calls, 1)
+        with self.engine.begin() as cn:
+            events = [dict(row) for row in cn.execute(select(audit)).mappings()]
+        self.assertNotIn(TAP, json.dumps(events, default=str))
+        self.assertTrue(any(row["actor_oid"] == APPROVER for row in events))
+        for recipients, subject, body in self.gateway.mail_calls:
+            self.assertEqual(recipients, ["registered@example.test", "backup@example.test"])
+            self.assertEqual(subject, "Brew アカウント復旧の申請状況")
+            self.assertIn("アカウント復旧申請", body)
+            self.assertNotIn(TAP, body)
+            self.assertNotIn(self.gateway.otp_calls[0][1], body)
+
+    def test_mismatch_and_ineligible_do_not_reveal_profile(self):
+        for changes, names in (({}, ("Wrong", "Applicant")), ({"accountEnabled": False}, ("Test", "Applicant")),
+                               ({"userPrincipalName": "different@example.test"}, ("Test", "Applicant"))):
+            with self.subTest(changes=changes, names=names):
+                self.gateway.person = {**PROFILE, **changes}
+                with self.assertRaises(HTTPException) as caught:
+                    self.service.start(None, self.ip, "applicant@example.test", *names)
+                self.assertEqual(caught.exception.status_code, 400)
+                self.assertNotIn("registered", caught.exception.detail)
+        self.gateway.person = copy.deepcopy(PROFILE)
+        self.gateway.member_allowed = False
+        with self.assertRaises(HTTPException):
+            self.start()
+        with self.engine.begin() as cn:
+            self.assertEqual(cn.execute(select(workflows)).all(), [])
+
+    def test_contacts_come_only_from_registered_registry(self):
+        result, token = self.start()
+        self.assertTrue(all(item["kind"] == "email" for item in result["contacts"]))
+        self.assertNotIn("registered@example.test", json.dumps(result, default=str))
+        with self.assertRaises(HTTPException) as caught:
+            self.service.send_code(token, self.ip, "attacker@example.test")
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(self.gateway.otp_calls, [])
+        self.service.send_code(token, self.ip, result["contacts"][1]["id"])
+        self.assertEqual(self.gateway.otp_calls[0][0]["value"], "backup@example.test")
+        self.assertIsNotNone(self.row()["otp_hash"])
+        self.assertNotIn(self.gateway.otp_calls[0][1], self.row()["otp_hash"])
+
+    def test_five_incorrect_attempts_lock_only_workflow(self):
+        result, token = self.start()
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        correct = self.gateway.otp_calls[0][1]
+        wrong = "000000" if correct != "000000" else "000001"
+        for _ in range(4):
+            with self.assertRaises(HTTPException):
+                self.service.verify(token, self.ip, wrong)
+        result = self.service.verify(token, self.ip, wrong)
+        self.assertEqual(result["stage"], "locked")
+        self.assertIn("この復旧申請をロックしました", result["reason"])
+        self.assertNotIn("request_id", result)
+        self.assertEqual(self.row()["otp_attempts"], 5)
+        self.assertIsNone(self.row()["profile_enc"])
+        self.assertIsNone(self.row()["otp_hash"])
+        self.assertEqual(self.service.verify(token, self.ip, correct)["stage"], "locked")
+        self.assertEqual(self.gateway.tap_calls, 0)
+        self.assertTrue(self.gateway.person["accountEnabled"])
+
+    def test_resend_wait_limit_and_attempts_never_reset(self):
+        result, token = self.start()
+        contact = result["contacts"][0]["id"]
+        self.service.send_code(token, self.ip, contact)
+        code = self.gateway.otp_calls[0][1]
+        with self.assertRaises(HTTPException):
+            self.service.verify(token, self.ip, "000000" if code != "000000" else "000001")
+        with self.assertRaises(HTTPException) as caught:
+            self.service.send_code(token, self.ip, contact)
+        self.assertEqual(caught.exception.status_code, 429)
+        for _ in range(2):
+            self.elapse_send_cooldown()
+            self.service.send_code(token, self.ip, contact)
+        self.assertEqual(self.row()["send_count"], 3)
+        self.assertEqual(self.row()["otp_attempts"], 1)
+        self.elapse_send_cooldown()
+        with self.assertRaises(HTTPException):
+            self.service.send_code(token, self.ip, contact)
+        self.assertEqual(len(self.gateway.otp_calls), 3)
+
+    def test_resend_invalidates_previous_code(self):
+        result, token = self.start()
+        with patch("app.brew.service.secrets.randbelow", side_effect=[123456, 654321]):
+            self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+            self.elapse_send_cooldown()
+            self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        with self.assertRaises(HTTPException):
+            self.service.verify(token, self.ip, "123456")
+        self.assertEqual(self.service.verify(token, self.ip, "654321")["stage"], "pending")
+
+    def test_delivery_failure_is_counted_and_invalidates_code(self):
+        result, token = self.start()
+        self.gateway.fail_otp = True
+        with self.assertLogs("mountain.brew", level="WARNING") as logged:
+            with self.assertRaises(HTTPException) as caught:
+                self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(self.row()["send_count"], 1)
+        self.assertIsNone(self.row()["otp_hash"])
+        self.assertNotIn(self.gateway.otp_calls[0][1], str(logged.output))
+        self.assertNotIn("registered@example.test", str(logged.output))
+
+    def test_send_reservation_survives_unexpected_delivery_interruption(self):
+        result, token = self.start()
+        with patch.object(self.gateway, "otp", side_effect=RuntimeError("simulated process interruption")):
+            with self.assertRaises(RuntimeError):
+                self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.assertEqual(self.row()["send_count"], 1)
+        self.service.reset(token, self.ip)
+        result, token = self.start()
+        with self.assertRaises(HTTPException) as caught:
+            self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertEqual(self.gateway.otp_calls, [])
+
+    def test_expired_otp_cannot_verify(self):
+        result, token = self.start()
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.change(otp_expires_at=utcnow() - timedelta(seconds=1))
+        with self.assertRaises(HTTPException):
+            self.service.verify(token, self.ip, self.gateway.otp_calls[0][1])
+        self.service.sweep()
+        self.assertIsNone(self.row()["otp_hash"])
+
+    def test_session_expiry_scrubs_without_client_polling(self):
+        self.start()
+        self.change(expires_at=utcnow() - timedelta(seconds=1))
+        self.service.sweep()
+        self.assertEqual(self.row()["stage"], "expired")
+        self.assertIsNone(self.row()["profile_enc"])
+        self.assertIsNone(self.row()["subject_enc"])
+        self.assertIsNone(self.row()["active_target_key"])
+
+    def test_tap_expiry_and_hard_workflow_expiry_scrub(self):
+        request_id, token = self.pending()
+        self.service.decision(request_id, "approve", "", ACTOR)
+        self.change(tap_expires_at=utcnow() - timedelta(seconds=1), guard_until=utcnow() - timedelta(seconds=1))
+        result = self.service.session(token)
+        self.assertEqual(result["stage"], "expired")
+        self.assertNotIn("tap", result)
+        self.assertIsNone(self.row()["tap_enc"])
+        self.assertIsNone(self.row()["profile_enc"])
+        self.assertIsNone(self.row()["active_account_key"])
+
+    def test_approved_history_survives_tap_expiry_without_retaining_registry_or_tap(self):
+        request_id, token = self.pending()
+        reason = "本人からの復旧依頼を確認済みです。"
+        approved = self.service.decision(request_id, "approve", reason, ACTOR)
+        self.change(tap_expires_at=utcnow() - timedelta(seconds=1),
+                    guard_until=utcnow() - timedelta(seconds=1))
+        self.service.sweep()
+        row = self.row()
+        self.assertEqual(row["stage"], "expired")
+        self.assertEqual(row["decision_outcome"], "approved")
+        self.assertEqual(row["decision_reason"], reason)
+        self.assertIsNone(row["profile_enc"])
+        self.assertIsNone(row["tap_enc"])
+        self.assertIsNone(row["otp_hash"])
+        self.assertIsNone(row["contact_id"])
+        subject = self.service.secrets.decrypt(row["subject_enc"])
+        self.assertEqual(subject, {key: PROFILE[key] for key in ("id", "userPrincipalName", "displayName")})
+        self.assertNotIn(PROFILE["userPrincipalName"].encode(), row["subject_enc"])
+        public = self.service.session(token)
+        self.assertEqual(public["stage"], "expired")
+        self.assertNotIn("tap", public)
+        self.assertNotIn("contacts", public)
+        self.assertNotEqual(public["reason"], reason)
+        history = self.service.approvals()["items"][0]
+        self.assertEqual(history["stage"], "approved")
+        self.assertEqual(history["upn"], PROFILE["userPrincipalName"])
+        self.assertEqual(history["display_name"], PROFILE["displayName"])
+        self.assertEqual(history["reason"], reason)
+        self.assertEqual(history["approver_name"], ACTOR["name"])
+        self.assertEqual(history["decided_at"], approved["decided_at"])
+        self.assertEqual(history["contact_label"], "r***@example.test")
+        self.assertNotIn(TAP, json.dumps(history, default=str))
+        self.service.decision(request_id, "approve", "再試行", ACTOR)
+        self.assertEqual(self.gateway.tap_calls, 1)
+
+    def test_rejected_history_survives_session_expiry(self):
+        request_id, token = self.pending()
+        reason = "対面での本人確認を先に行ってください。"
+        rejected = self.service.decision(request_id, "reject", reason, ACTOR)
+        self.change(expires_at=utcnow() - timedelta(seconds=1))
+        self.service.sweep()
+        self.assertEqual(self.service.session(token)["stage"], "expired")
+        row = self.row()
+        self.assertIsNone(row["profile_enc"])
+        self.assertIsNone(row["tap_enc"])
+        self.assertEqual(row["decision_outcome"], "rejected")
+        self.assertEqual(row["decision_reason"], reason)
+        history = self.service.approvals()["items"][0]
+        self.assertEqual(history["stage"], "rejected")
+        self.assertEqual(history["upn"], PROFILE["userPrincipalName"])
+        self.assertEqual(history["display_name"], PROFILE["displayName"])
+        self.assertEqual(history["reason"], reason)
+        self.assertEqual(history["decided_at"], rejected["decided_at"])
+        self.assertEqual(self.gateway.tap_calls, 0)
+
+    def test_expired_pending_history_preserves_only_verified_subject(self):
+        _, token = self.pending()
+        self.change(expires_at=utcnow() - timedelta(seconds=1))
+        self.service.sweep()
+        history = self.service.approvals()["items"][0]
+        self.assertEqual(history["stage"], "expired")
+        self.assertEqual(history["upn"], PROFILE["userPrincipalName"])
+        self.assertNotIn("decided_at", history)
+        self.assertIsNone(self.row()["profile_enc"])
+        self.assertIsNone(self.row()["decision_outcome"])
+        self.assertEqual(self.service.session(token)["stage"], "expired")
+
+    def test_legacy_verified_history_is_backfilled_before_expiry_scrub(self):
+        request_id, _ = self.pending()
+        reason = "管理窓口にて確認済みです。"
+        self.service.decision(request_id, "approve", reason, ACTOR)
+        self.change(subject_enc=None, verified_contact_label=None, decision_outcome=None,
+                    decision_reason=None, decided_at=None,
+                    tap_expires_at=utcnow() - timedelta(seconds=1),
+                    guard_until=utcnow() - timedelta(seconds=1))
+        self.service.sweep()
+        self.assertIsNone(self.row()["profile_enc"])
+        self.assertIsNone(self.row()["tap_enc"])
+        history = self.service.approvals()["items"][0]
+        self.assertEqual(history["stage"], "approved")
+        self.assertEqual(history["upn"], PROFILE["userPrincipalName"])
+        self.assertEqual(history["reason"], reason)
+        self.assertEqual(history["contact_label"], "r***@example.test")
+        self.assertIsNotNone(history["decided_at"])
+
+    def test_pending_expiry_prevents_approval(self):
+        request_id, token = self.pending()
+        self.change(expires_at=utcnow() - timedelta(seconds=1))
+        self.assertEqual(self.service.decision(request_id, "approve", "", ACTOR)["stage"], "expired")
+        self.assertEqual(self.gateway.tap_calls, 0)
+        self.assertIsNone(self.row()["profile_enc"])
+
+    def test_account_rate_limit_survives_reset_new_service_and_normalization(self):
+        for _ in range(5):
+            _, token = self.start()
+            self.service.reset(token, self.ip)
+        other_service = BrewService(self.engine, self.cfg, self.gateway)
+        with self.assertRaises(HTTPException) as caught:
+            other_service.start(None, "192.0.2.50", "APPLICANT@EXAMPLE.TEST", "Test", "Applicant")
+        self.assertEqual(caught.exception.status_code, 429)
+
+    def test_send_cooldown_survives_reset_and_new_session(self):
+        result, token = self.start()
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.service.reset(token, self.ip)
+        result, token = self.start()
+        restarted = BrewService(self.engine, self.cfg, self.gateway)
+        with self.assertRaises(HTTPException) as caught:
+            restarted.send_code(token, "192.0.2.55", result["contacts"][0]["id"])
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertEqual(caught.exception.headers["Retry-After"], "60")
+        self.assertEqual(len(self.gateway.otp_calls), 1)
+        self.elapse_send_cooldown()
+        restarted.send_code(token, "192.0.2.55", result["contacts"][0]["id"])
+        self.assertEqual(len(self.gateway.otp_calls), 2)
+
+    def test_verify_reload_retains_registered_contact_ids_and_masks(self):
+        result, token = self.start()
+        contacts = result["contacts"]
+        self.service.send_code(token, self.ip, contacts[0]["id"])
+        restarted = BrewService(self.engine, self.cfg, self.gateway)
+        result = restarted.session(token)
+        self.assertEqual(result["stage"], "verify")
+        self.assertEqual(result["contacts"], contacts)
+        self.assertEqual(result["contact_label"], contacts[0]["label"])
+        self.assertNotIn(PROFILE["mail"], json.dumps(result, default=str))
+        self.assertEqual(len(self.gateway.otp_calls[0][1]), 6)
+
+    def test_ip_rate_limit_covers_different_accounts(self):
+        for index in range(20):
+            self.service.charge("start", self.ip, str(index))
+        with self.assertRaises(HTTPException) as caught:
+            self.service.charge("start", self.ip, "new-account")
+        self.assertEqual(caught.exception.status_code, 429)
+
+    def test_failed_identity_attempts_are_account_throttled(self):
+        self.gateway.person = None
+        for index in range(5):
+            with self.assertRaises(HTTPException) as caught:
+                self.service.start(None, str(index), "applicant@example.test", "Test", "Applicant")
+            self.assertEqual(caught.exception.status_code, 400)
+        with self.assertRaises(HTTPException) as caught:
+            self.service.start(None, "new-ip", "APPLICANT@EXAMPLE.TEST", "Test", "Applicant")
+        self.assertEqual(caught.exception.status_code, 429)
+
+    def test_account_verify_limit_spans_sessions_and_ips(self):
+        key = self.service.secrets.digest("account", "applicant@example.test")
+        for index in range(10):
+            self.service.charge("verify", str(index), key)
+        with self.assertRaises(HTTPException):
+            self.service.charge("verify", "fresh-ip", key)
+
+    def test_reset_does_not_revoke_pending_or_bypass_active_recovery(self):
+        request_id, token = self.pending()
+        self.service.reset(token, self.ip)
+        self.assertEqual(self.service.session(token)["stage"], "start")
+        self.assertEqual(self.row()["stage"], "pending")
+        with self.assertRaises(HTTPException):
+            self.start()
+        self.service.decision(request_id, "approve", "", ACTOR)
+        self.assertEqual(self.row()["stage"], "approved")
+        self.assertEqual(self.service.session(token)["stage"], "start")
+
+    def test_same_object_new_upn_cannot_bypass_active_request(self):
+        self.pending()
+        self.gateway.person["userPrincipalName"] = "renamed@example.test"
+        with self.assertRaises(HTTPException):
+            self.service.start(None, self.ip, "renamed@example.test", "Test", "Applicant")
+
+    def test_self_decision_oid_and_upn_are_denied_and_audited(self):
+        request_id, _ = self.pending()
+        for actor in ({**ACTOR, "oid": APPLICANT},
+                      {**ACTOR, "upn": "APPLICANT@EXAMPLE.TEST"}):
+            with self.assertRaises(HTTPException) as caught:
+                self.service.decision(request_id, "approve", "", actor)
+            self.assertEqual(caught.exception.status_code, 403)
+        self.assertEqual(self.gateway.tap_calls, 0)
+        with self.engine.begin() as cn:
+            self.assertEqual(len(cn.execute(select(audit).where(audit.c.event == "self_decision_denied")).all()), 2)
+
+    def test_reject_and_repeat_approval_never_issue_again(self):
+        request_id, token = self.pending()
+        result = self.service.decision(request_id, "reject", "Contact the help desk", ACTOR)
+        self.assertEqual(result["stage"], "rejected")
+        self.assertEqual(self.service.session(token)["reason"], "Contact the help desk")
+        self.assertEqual(self.service.decision(request_id, "approve", "", ACTOR)["stage"], "rejected")
+        self.assertEqual(self.gateway.tap_calls, 0)
+
+    def test_double_approve_returns_existing_without_graph_replay(self):
+        request_id, _ = self.pending()
+        for _ in range(2):
+            self.assertEqual(self.service.decision(request_id, "approve", "", ACTOR)["stage"], "approved")
+        self.assertEqual(self.gateway.tap_calls, 1)
+
+    def test_eligibility_is_rechecked_before_graph_write(self):
+        request_id, _ = self.pending()
+        self.gateway.person["accountEnabled"] = False
+        with self.assertLogs("mountain.brew", level="ERROR"):
+            self.assertEqual(self.service.decision(request_id, "approve", "", ACTOR)["stage"], "failed")
+        self.assertEqual(self.gateway.tap_calls, 0)
+        self.assertIsNone(self.row()["active_account_key"])
+
+    def test_identity_group_is_rechecked_before_graph_write(self):
+        request_id, _ = self.pending()
+        self.gateway.member_allowed = False
+        with self.assertLogs("mountain.brew", level="ERROR"):
+            self.assertEqual(self.service.decision(request_id, "approve", "", ACTOR)["stage"], "failed")
+        self.assertEqual(self.gateway.tap_calls, 0)
+
+    def test_ambiguous_graph_outcome_cannot_retry_or_start_another_workflow(self):
+        request_id, token = self.pending()
+        self.gateway.fail_tap = True
+        with self.assertLogs("mountain.brew", level="ERROR"):
+            result = self.service.decision(request_id, "approve", "", ACTOR)
+        self.assertEqual(result["stage"], "failed")
+        self.assertIn("発行結果を確認できません", result["reason"])
+        self.assertIsNotNone(self.row()["active_account_key"])
+        self.assertEqual(self.service.decision(request_id, "approve", "", ACTOR)["stage"], "failed")
+        self.service.reset(token, self.ip)
+        with self.assertRaises(HTTPException):
+            self.start()
+        self.assertEqual(self.gateway.tap_calls, 1)
+
+    def test_crashed_issuance_becomes_failed_without_retry(self):
+        request_id, _ = self.pending()
+        self.change(stage="issuing", issuing_at=utcnow() - timedelta(minutes=3),
+                    guard_until=utcnow() + timedelta(hours=24))
+        with self.assertLogs("mountain.brew", level="ERROR"):
+            self.service.sweep()
+        self.assertEqual(self.row()["stage"], "failed")
+        self.assertEqual(self.service.decision(request_id, "approve", "", ACTOR)["stage"], "failed")
+        self.assertEqual(self.gateway.tap_calls, 0)
+
+    def test_unknown_outcome_guard_outlives_browser_expiry_then_releases(self):
+        request_id, _ = self.pending()
+        self.change(stage="failed", expires_at=utcnow() - timedelta(seconds=1),
+                    guard_until=utcnow() + timedelta(days=20))
+        self.service.sweep()
+        self.assertEqual(self.row()["stage"], "expired")
+        self.assertIsNotNone(self.row()["active_target_key"])
+        self.assertIsNone(self.row()["profile_enc"])
+        self.change(guard_until=utcnow() - timedelta(seconds=1))
+        self.service.sweep()
+        self.assertIsNone(self.row()["active_target_key"])
+
+    def test_notifications_fail_explicitly_but_recovery_continues(self):
+        self.gateway.fail_mail = True
+        with self.assertLogs("mountain.brew", level="WARNING"):
+            request_id, token = self.pending()
+        self.assertIn("notification_warning", self.service.session(token))
+        self.assertIn("登録メールアドレスへ通知できませんでした",
+                      self.service.session(token)["notification_warning"])
+        with self.assertLogs("mountain.brew", level="WARNING"):
+            result = self.service.decision(request_id, "approve", "", ACTOR)
+        self.assertEqual(result["stage"], "approved")
+        self.assertIn("notification_warning", result)
+        self.assertEqual(self.service.session(token)["tap"], TAP)
+
+    def test_pending_lifetime_is_24_hours_from_original_start(self):
+        self.pending()
+        row = self.row()
+        self.assertEqual(row["expires_at"] - row["created_at"], timedelta(hours=24))
+
+    def test_unverified_request_is_not_an_approval(self):
+        self.start()
+        self.assertEqual(self.service.approvals(), {"items": []})
+        with self.assertRaises(HTTPException) as caught:
+            self.service.decision(self.row()["id"], "approve", "", ACTOR)
+        self.assertEqual(caught.exception.status_code, 404)
+
+
+class RouteTests(FlowFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.settings_patch = patch.object(routes, "settings", self.cfg)
+        self.settings_patch.start()
+        self.app = FastAPI()
+        self.app.add_middleware(routes.BrewSecurityMiddleware)
+        self.app.add_exception_handler(routes.StarletteHTTPException, routes.brew_http_exception_handler)
+        self.app.include_router(routes.router)
+        self.app.dependency_overrides[routes.get_service] = lambda: self.service
+        self.client = TestClient(self.app, base_url=ORIGIN)
+        self.headers = {"Origin": ORIGIN, "X-Brew-Request": "1"}
+        self.payload = {"oid": APPROVER, "tid": TENANT, "scp": "access_as_user", "name": ACTOR["name"],
+                        "preferred_username": ACTOR["upn"]}
+
+    def tearDown(self):
+        self.client.close()
+        self.settings_patch.stop()
+        super().tearDown()
+
+    def test_cookie_flags_and_no_store_all_responses(self):
+        response = self.client.post("/api/brew/start", headers=self.headers,
+                                    json={"upn": PROFILE["userPrincipalName"], "given_name": "Test", "surname": "Applicant"})
+        self.assertEqual(response.status_code, 200)
+        cookie_header = response.headers["set-cookie"]
+        for flag in ("HttpOnly", "Secure", "SameSite=strict", "Path=/api/brew", "Max-Age=86400"):
+            self.assertIn(flag, cookie_header)
+        for method, path, kwargs in (
+            ("GET", "/api/brew/session", {}),
+            ("POST", "/api/brew/verify", {"headers": self.headers, "json": {"code": "secret-invalid"}}),
+            ("POST", "/api/brew/reset", {"json": {}}),
+            ("GET", "/api/brew/not-a-route", {}),
+            ("GET", "/api/brew/approvals", {}),
+        ):
+            response = self.client.request(method, path, **kwargs)
+            for key, value in SECURITY_HEADERS.items():
+                self.assertEqual(response.headers[key], value)
+            self.assertNotIn("secret-invalid", response.text)
+
+    def test_absent_session_and_no_id_only_public_endpoint(self):
+        self.assertEqual(self.client.get("/api/brew/session").json(), {"stage": "start"})
+        request_id, _ = self.pending()
+        self.assertEqual(self.client.get(f"/api/brew/{request_id}").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/brew/requests/{request_id}/tap").status_code, 404)
+        self.assertEqual(self.client.get("/api/brew/session", params={"request_id": request_id}).json(), {"stage": "start"})
+
+    def test_csrf_requires_both_headers_even_with_cookie_or_bearer(self):
+        for headers in ({}, {"Origin": ORIGIN}, {"X-Brew-Request": "1"},
+                        {"Origin": "https://evil.example.test", "X-Brew-Request": "1"},
+                        {"Origin": "null", "X-Brew-Request": "1"}):
+            response = self.client.post("/api/brew/reset", json={}, headers=headers)
+            self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.client.post("/api/brew/reset", json={}, headers=self.headers).status_code, 200)
+
+    def test_credential_reads_do_not_inherit_permissive_global_cors(self):
+        request_id, token = self.pending()
+        self.service.decision(request_id, "approve", "", ACTOR)
+        self.client.cookies.set(COOKIE_NAME, token)
+        response = self.client.get("/api/brew/session", headers={"Origin": "https://other.example.test"})
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn(TAP, response.text)
+        self.assertEqual(self.client.get("/api/brew/session").json()["tap"], TAP)
+
+    def test_disabled_unconfigured_and_dev_auth_fail_closed(self):
+        for change in ({"brew_enabled": False}, {"brew_secret_key": ""}, {"auth_mode": "dev"}):
+            with patch.object(routes, "settings", config(**change)):
+                for path in ("/api/brew/session", "/api/brew/approvals"):
+                    response = self.client.get(path)
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_non_mountain_approver_uses_entra_and_fresh_group_membership(self):
+        # There is intentionally no users/users_roles table in this database.
+        with patch.object(routes, "_verify_token", return_value=self.payload):
+            for _ in range(2):
+                response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer test-token"})
+                self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.gateway.member_calls, [(APPROVER, APPROVER_GROUP)] * 2)
+
+    def test_real_jwt_signature_audience_and_issuer_validation(self):
+        import jwt
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from app import auth
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        jwk["kid"] = "brew-unit-test"
+        now = utcnow()
+        claims = {**self.payload, "aud": CLIENT_ID, "iss": f"https://login.microsoftonline.com/{TENANT}/v2.0",
+                  "iat": now, "exp": now + timedelta(minutes=5)}
+        with patch.object(auth, "settings", self.cfg), patch.object(auth, "_get_jwks", return_value={"keys": [jwk]}):
+            good = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+            response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + good})
+            self.assertEqual(response.status_code, 200)
+            for changed in ({"aud": "wrong-audience"}, {"iss": "https://evil.example.test"},
+                            {"exp": now - timedelta(minutes=1)}):
+                token = jwt.encode({**claims, **changed}, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+                response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + token})
+                self.assertEqual(response.status_code, 401)
+            wrong_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            token = jwt.encode(claims, wrong_key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+            response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + token})
+            self.assertEqual(response.status_code, 401)
+        self.assertEqual(len(self.gateway.member_calls), 1)
+
+    def test_approver_membership_has_no_admin_or_group_claim_bypass(self):
+        self.gateway.member_allowed = False
+        payload = {**self.payload, "roles": ["admin"], "groups": [APPROVER_GROUP]}
+        with patch.object(routes, "_verify_token", return_value=payload):
+            response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer test-token"})
+        self.assertEqual(response.status_code, 403)
+
+    def test_approver_claims_require_same_tenant_oid_and_delegated_scope(self):
+        for change in ({"tid": str(uuid4())}, {"oid": "not-an-object-id"}, {"tid": None},
+                       {"scp": "other"}, {"scp": None}, {"scp": ["access_as_user"]}, {"idtyp": "app"}):
+            with patch.object(routes, "_verify_token", return_value={**self.payload, **change}):
+                response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer test-token"})
+                self.assertIn(response.status_code, (401, 403), change)
+        self.assertEqual(self.gateway.member_calls, [])
+
+    def test_approval_decision_auth_reason_and_self_guard(self):
+        request_id, _ = self.pending()
+        url = f"/api/brew/approvals/{request_id}/decision"
+        self.assertEqual(self.client.post(url, headers=self.headers,
+                                        json={"decision": "approve", "reason": ""}).status_code, 401)
+        with patch.object(routes, "_verify_token", return_value=self.payload):
+            headers = {**self.headers, "Authorization": "Bearer token"}
+            self.assertEqual(self.client.post(url, headers=headers,
+                                            json={"decision": "reject", "reason": "   "}).status_code, 422)
+            self.assertEqual(self.client.post(url, headers=headers,
+                                            json={"decision": "reject", "reason": "Help desk review"}).json()["stage"], "rejected")
+
+    def test_no_store_and_sanitization_on_unexpected_errors(self):
+        with patch.object(self.service, "session", side_effect=RuntimeError("secret contact or token")):
+            with self.assertLogs("mountain.brew", level="ERROR") as logged:
+                response = self.client.get("/api/brew/session")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertNotIn("secret contact", response.text + str(logged.output))
+
+    def test_generated_http_errors_are_japanese_without_changing_other_routes(self):
+        for method, path, kwargs in (
+            ("GET", "/api/brew/not-a-route", {}),
+            ("POST", "/api/brew/session", {"headers": self.headers, "json": {}}),
+            ("POST", "/api/brew/start", {"headers": self.headers, "json": {}}),
+            ("POST", "/api/brew/reset", {"json": {}}),
+            ("GET", "/api/brew/approvals", {}),
+        ):
+            response = self.client.request(method, path, **kwargs)
+            self.assertGreaterEqual(response.status_code, 400)
+            self.assertRegex(response.json()["detail"], r"[ぁ-んァ-ヶ一-龯]")
+        with patch.object(routes, "settings", config(brew_enabled=False)):
+            response = self.client.get("/api/brew/session")
+            self.assertRegex(response.json()["detail"], r"[ぁ-んァ-ヶ一-龯]")
+        self.assertEqual(self.client.get("/unrelated").json()["detail"], "Not Found")
+
+    def test_reset_deletes_cookie(self):
+        self.client.post("/api/brew/start", headers=self.headers,
+                         json={"upn": PROFILE["userPrincipalName"], "given_name": "Test", "surname": "Applicant"})
+        response = self.client.post("/api/brew/reset", json={}, headers=self.headers)
+        self.assertEqual(response.json(), {"stage": "start"})
+        self.assertIn("Max-Age=0", response.headers["set-cookie"])
+        self.assertIn("Path=/api/brew", response.headers["set-cookie"])
+
+    def test_client_ip_never_reads_forwarding_headers_directly(self):
+        from fastapi import Request
+        request = Request({"type": "http", "client": ("192.0.2.45", 1234),
+                           "headers": [(b"x-forwarded-for", b"203.0.113.99"),
+                                       (b"x-real-ip", b"203.0.113.99")]})
+        self.assertEqual(routes.client_ip(request), "192.0.2.45")
+
+    def test_uvicorn_trusts_only_explicit_proxy_and_ignores_spoofed_chain_prefix(self):
+        from fastapi import Request
+        from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+        observed = []
+
+        async def capture(scope, receive, send):
+            observed.append(routes.client_ip(Request(scope)))
+
+        async def exercise():
+            for peer, trust in (("192.0.2.45", "10.23.1.5"),
+                                ("10.23.1.5", "10.23.1.5"),
+                                ("10.23.1.5", "127.0.0.1")):
+                scope = {"type": "http", "client": (peer, 1234), "scheme": "http",
+                         "headers": [(b"x-forwarded-for", b"203.0.113.99, 198.51.100.25")]}
+                await ProxyHeadersMiddleware(capture, trusted_hosts=trust)(scope, None, None)
+        asyncio.run(exercise())
+        self.assertEqual(observed, ["192.0.2.45", "198.51.100.25", "10.23.1.5"])
+
+
+class ConfigAndGatewayTests(unittest.TestCase):
+    def test_default_disabled_and_required_configuration(self):
+        self.assertFalse(Settings(_env_file=None).brew_enabled)
+        self.assertEqual(configuration_errors(config()), [])
+        for field, value in (("brew_secret_key", ""), ("brew_secret_key", "x" * 32),
+                             ("brew_secret_key", base64.urlsafe_b64encode(b"x" * 32).decode()),
+                             ("brew_public_origin", "http://example.test"),
+                             ("brew_public_origin", ORIGIN + "/path"),
+                             ("brew_public_origin", "https://user:password@example.test"),
+                             ("brew_tap_minutes", 9), ("brew_tap_minutes", 43201),
+                             ("brew_graph_client_secret", ""), ("brew_mail_from", ""),
+                             ("brew_identity_group_id", ""), ("brew_approver_group_id", ""),
+                             ("entra_api_client_id", ""), ("auth_mode", "dev"),
+                             ("brew_freepbx_api_url", "https://pbx.example.test/api.php")):
+            with self.subTest(field=field, value=value):
+                self.assertTrue(configuration_errors(config(**{field: value})))
+        self.assertEqual(configuration_errors(config(brew_tap_minutes=43200)), [])
+        self.assertTrue(configuration_errors(config(brew_approver_group_id=IDENTITY_GROUP)))
+        self.assertTrue(configuration_errors(config(entra_group_admins=APPROVER_GROUP)))
+        self.assertTrue(configuration_errors(config(entra_spa_client_id=CLIENT_ID)))
+
+    def test_encryption_authenticates_ciphertext_and_separates_hmac_domains(self):
+        secret = Secrets(config().brew_secret_key)
+        ciphertext = secret.encrypt({"contact": "private@example.test", "tap": TAP})
+        self.assertEqual(secret.decrypt(ciphertext)["tap"], TAP)
+        with self.assertRaises(InvalidToken):
+            secret.decrypt(ciphertext[:-1] + b"0")
+        self.assertNotEqual(secret.digest("otp", "same"), secret.digest("account", "same"))
+
+    def test_phone_choices_are_optional_and_masked(self):
+        contacts = registered_contacts(PROFILE, True)
+        phone = next(item for item in contacts if item["kind"] == "phone")
+        self.assertEqual(phone["label"], "***5678")
+        self.assertFalse(any(item["kind"] == "phone" for item in registered_contacts(PROFILE, False)))
+
+    def test_graph_and_pbx_wire_contracts_without_network(self):
+        cfg = config(brew_freepbx_api_url="https://pbx.example.test/api.php",
+                     brew_freepbx_api_key="test-pbx-key", brew_freepbx_prefix="9101")
+        requests, client_options = [], []
+        real_client = httpx.Client
+
+        def respond(request):
+            requests.append(request)
+            if request.url.host == "login.microsoftonline.com":
+                return httpx.Response(200, json={"access_token": "test-app-token", "expires_in": 3600})
+            if request.url.host == "pbx.example.test":
+                return httpx.Response(200, json={"status": "success"})
+            if "checkMemberGroups" in request.url.path:
+                return httpx.Response(200, json={"value": [IDENTITY_GROUP]})
+            if request.url.path.endswith("/sendMail"):
+                return httpx.Response(202)
+            if request.url.path.endswith("/temporaryAccessPassMethods"):
+                return httpx.Response(201, json={"temporaryAccessPass": TAP, "isUsableOnce": True,
+                                                "startDateTime": utcnow().isoformat(), "lifetimeInMinutes": 10})
+            return httpx.Response(200, json=PROFILE)
+
+        def make_client(**kwargs):
+            client_options.append(kwargs)
+            return real_client(transport=httpx.MockTransport(respond), **kwargs)
+
+        with patch("app.brew.gateway.httpx.Client", side_effect=make_client):
+            gateway = Gateway(cfg)
+            gateway.profile("applicant+tag@example.test")
+            self.assertTrue(gateway.member(APPLICANT, IDENTITY_GROUP))
+            gateway.otp({"kind": "phone", "value": "+81 90 1234 5678"}, "123456", utcnow())
+            gateway.otp({"kind": "email", "value": "registered@example.test"}, "123456", utcnow())
+            tap, expiry = gateway.create_tap(APPLICANT)
+        self.assertEqual(tap, TAP)
+        token = requests[0]
+        self.assertEqual(token.url.path, f"/{TENANT}/oauth2/v2.0/token")
+        self.assertIn(b"scope=https%3A%2F%2Fgraph.microsoft.com%2F.default", token.content)
+        profile = requests[1]
+        self.assertIn(b"applicant%2Btag%40example.test", profile.url.raw_path)
+        self.assertIn("accountEnabled", profile.url.params["$select"])
+        group = next(request for request in requests if request.url.path.endswith("checkMemberGroups"))
+        self.assertEqual(json.loads(group.content), {"groupIds": [IDENTITY_GROUP]})
+        pbx = next(request for request in requests if request.url.host == "pbx.example.test")
+        self.assertEqual(json.loads(pbx.content)["action"], "tap_otp_call")
+        self.assertEqual(json.loads(pbx.content)["exten"], "9101819012345678")
+        self.assertEqual(pbx.headers["X-API-KEY"], "test-pbx-key")
+        self.assertNotIn(TAP, pbx.content.decode())
+        mail = next(request for request in requests if request.url.path.endswith("/sendMail"))
+        message = json.loads(mail.content)["message"]
+        self.assertEqual(message["subject"], "Brew 本人確認コード")
+        self.assertIn("本人確認コード：123456", message["body"]["content"])
+        self.assertIn("日本時間", message["body"]["content"])
+        issuance = next(request for request in requests if request.url.path.endswith("/temporaryAccessPassMethods"))
+        self.assertEqual(json.loads(issuance.content), {"lifetimeInMinutes": 10, "isUsableOnce": True})
+        self.assertTrue(all(options["verify"] is True and options["follow_redirects"] is False
+                            and options["timeout"].read == 15 for options in client_options))
+        self.assertEqual(sum(request.url.host == "login.microsoftonline.com" for request in requests), 1)
+
+    def test_provider_errors_are_sanitized_and_tap_post_is_not_retried(self):
+        gateway = Gateway(config())
+        gateway._token, gateway._token_until = "fake", float("inf")
+        calls = []
+        real_client = httpx.Client
+
+        def respond(request):
+            calls.append(request)
+            raise httpx.ReadTimeout("DO NOT LEAK OTP OR TAP", request=request)
+
+        with patch("app.brew.gateway.httpx.Client",
+                   side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs)):
+            with self.assertRaises(ProviderError) as caught:
+                gateway.create_tap(APPLICANT)
+        self.assertEqual(str(caught.exception), "graph_tap")
+        self.assertEqual(len(calls), 1)
+
+    def test_invalid_successful_tap_response_is_ambiguous(self):
+        gateway = Gateway(config())
+        with patch.object(gateway, "_request", return_value={"temporaryAccessPass": TAP}):
+            with self.assertRaises(ProviderError) as caught:
+                gateway.create_tap(APPLICANT)
+        self.assertEqual(caught.exception.operation, "graph_tap_ambiguous")
+
+    def test_schema_initialization_is_advisory_locked_and_not_a_seed(self):
+        from unittest.mock import MagicMock
+        from sqlalchemy.dialects.postgresql import dialect
+        db = MagicMock()
+        db.dialect = dialect()
+        connection = db.begin.return_value.__enter__.return_value
+        connection.dialect = db.dialect
+        connection.get_execution_options.return_value = {}
+        with patch("app.brew.schema.metadata.create_all") as create:
+            ensure_brew_schema(db)
+            create.assert_called_once_with(connection)
+        statements = [str(call.args[0]) for call in connection.execute.call_args_list]
+        self.assertIn("pg_advisory_xact_lock", statements[0])
+        for column in HISTORY_COLUMNS:
+            self.assertTrue(any(f"ADD COLUMN IF NOT EXISTS {column} " in sql for sql in statements))
+        self.assertEqual({foreign.target_fullname for table in metadata.tables.values()
+                          for foreign in table.foreign_keys}, set())
+
+    def test_disabled_startup_never_initializes_schema(self):
+        with patch.object(routes, "settings", config(brew_enabled=False)):
+            with patch.object(routes, "ensure_brew_schema") as ensure:
+                self.assertIsNone(asyncio.run(routes.start_brew()))
+                ensure.assert_not_called()
+
+    def test_enabled_schema_startup_ignores_baseline_provisioning_flag(self):
+        from unittest.mock import MagicMock
+        service = MagicMock()
+
+        async def startup_and_shutdown():
+            task = await routes.start_brew()
+            self.assertIsNotNone(task)
+            await routes.stop_brew(task)
+
+        with patch.object(routes, "settings", config(auto_provision_enabled=False)):
+            with patch.object(routes, "ensure_brew_schema") as ensure:
+                with patch.object(routes, "get_service", return_value=service):
+                    asyncio.run(startup_and_shutdown())
+                    ensure.assert_called_once_with(routes.engine)
+                    service.sweep.assert_called_once_with()
+
+
+@unittest.skipUnless(os.environ.get("BREW_TEST_DATABASE_URL"),
+                     "No isolated PostgreSQL URL; set BREW_TEST_DATABASE_URL for real concurrency tests")
+class PostgreSQLConcurrencyTests(unittest.TestCase):
+    def setUp(self):
+        self.base = create_engine(os.environ["BREW_TEST_DATABASE_URL"])
+        if self.base.dialect.name != "postgresql":
+            self.skipTest("BREW_TEST_DATABASE_URL must be PostgreSQL")
+        self.schema = "brew_test_" + uuid4().hex
+        with self.base.begin() as cn:
+            cn.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+        self.engine = self.base.execution_options(schema_translate_map={None: self.schema})
+        ensure_brew_schema(self.engine)
+        ensure_brew_schema(self.engine)
+        self.gateway = FakeGateway()
+        self.service = BrewService(self.engine, config(), self.gateway)
+
+    def tearDown(self):
+        if hasattr(self, "schema"):
+            with self.base.begin() as cn:
+                cn.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+        self.base.dispose()
+
+    def pending(self):
+        result, token = self.service.start(None, "192.0.2.1", PROFILE["userPrincipalName"], "Test", "Applicant")
+        self.service.send_code(token, "192.0.2.1", result["contacts"][0]["id"])
+        return self.service.verify(token, "192.0.2.1", self.gateway.otp_calls[0][1])["request_id"], token
+
+    def test_concurrent_approval_issues_exactly_once(self):
+        request_id, _ = self.pending()
+        entered, release = threading.Event(), threading.Event()
+        original = self.gateway.create_tap
+
+        def blocked(oid):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return original(oid)
+
+        with patch.object(self.gateway, "create_tap", side_effect=blocked):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(self.service.decision, request_id, "approve", "", ACTOR)
+                self.assertTrue(entered.wait(10))
+                second = pool.submit(self.service.decision, request_id, "approve", "", ACTOR)
+                self.assertEqual(second.result(timeout=10)["stage"], "issuing")
+                release.set()
+                self.assertEqual(first.result(timeout=10)["stage"], "approved")
+        self.assertEqual(self.gateway.tap_calls, 1)
+
+    def test_existing_brew_tables_upgrade_history_columns_idempotently(self):
+        from sqlalchemy import inspect
+        with self.engine.begin() as cn:
+            for name in HISTORY_COLUMNS:
+                cn.execute(text(f'ALTER TABLE "{self.schema}".brew_workflows DROP COLUMN {name}'))
+        ensure_brew_schema(self.engine)
+        ensure_brew_schema(self.engine)
+        columns = {column["name"] for column in inspect(self.base).get_columns("brew_workflows", schema=self.schema)}
+        self.assertTrue(set(HISTORY_COLUMNS) <= columns)
+
+    def test_concurrent_ip_rate_is_not_lost(self):
+        def attempt(index):
+            try:
+                self.service.charge("start", "192.0.2.1", str(index))
+                return True
+            except HTTPException as exc:
+                self.assertEqual(exc.status_code, 429)
+                return False
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            allowed = list(pool.map(attempt, range(25)))
+        self.assertEqual(sum(allowed), 20)
+
+    def test_concurrent_start_retains_one_active_workflow(self):
+        def attempt(index):
+            try:
+                self.service.start(None, str(index), PROFILE["userPrincipalName"], "Test", "Applicant")
+                return True
+            except HTTPException as exc:
+                self.assertEqual(exc.status_code, 409)
+                return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(attempt, range(2))), 1)
+
+    def test_concurrent_fifth_attempt_locks_once(self):
+        result, token = self.service.start(None, "192.0.2.1", PROFILE["userPrincipalName"], "Test", "Applicant")
+        self.service.send_code(token, "192.0.2.1", result["contacts"][0]["id"])
+        with self.engine.begin() as cn:
+            cn.execute(update(workflows).values(otp_attempts=4))
+        wrong = "000000" if self.gateway.otp_calls[0][1] != "000000" else "000001"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda ip: self.service.verify(token, ip, wrong), ["192.0.2.2", "192.0.2.3"]))
+        self.assertEqual([result["stage"] for result in results], ["locked", "locked"])
+        with self.engine.begin() as cn:
+            self.assertEqual(cn.execute(select(workflows.c.otp_attempts)).scalar_one(), 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
