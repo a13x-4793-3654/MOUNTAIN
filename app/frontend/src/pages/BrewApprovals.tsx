@@ -30,9 +30,9 @@ const useStyles = makeStyles({
 export default function BrewApprovals() {
   const authenticated = useIsAuthenticated();
   if (!getRuntimeConfig().auth_enabled) {
-    return <BrewShell approval><h1>Brew 承認</h1><p>承認には Entra ID の設定とサインインが必要です。IT 管理者に連絡してください。</p></BrewShell>;
+    return <BrewShell mode="approval"><h1>Brew 承認</h1><p>承認には Entra ID の設定とサインインが必要です。IT 管理者に連絡してください。</p></BrewShell>;
   }
-  if (!authenticated) return <LoginPage brewApproval />;
+  if (!authenticated) return <LoginPage purpose="brewApproval" />;
   return <ApprovalsList />;
 }
 
@@ -72,7 +72,7 @@ function ApprovalsList() {
   const account = instance.getActiveAccount() ?? instance.getAllAccounts()[0];
 
   return (
-    <BrewShell approval>
+    <BrewShell mode="approval">
       <h1>Brew の申請・承認</h1>
       <p className={s.sub}>
         Brew 専用の承認グループで権限を確認します。MOUNTAIN の利用権限・管理者権限は使用しません。

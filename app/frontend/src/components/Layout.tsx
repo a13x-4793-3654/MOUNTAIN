@@ -5,7 +5,7 @@ import { useMsal } from "@azure/msal-react";
 import Logo from "./Logo";
 import SoftphoneHost from "./SoftphoneHost";
 import { useAuth } from "../auth/AuthContext";
-import { getRuntimeConfig } from "../auth/runtimeConfig";
+import { getRuntimeConfig, isBrewEnrollmentEnabled } from "../auth/runtimeConfig";
 import {
   Home20Regular,
   DocumentBulletList20Regular,
@@ -90,6 +90,7 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForegroundDisabled,
     cursor: "default",
   },
+  enrollmentLink: { textDecorationLine: "none" },
   content: {
     overflow: "auto",
     minHeight: 0,
@@ -166,6 +167,11 @@ export default function Layout({ children }: { children: ReactNode }) {
             </div>
           );
         })}
+        {isBrewEnrollmentEnabled() && (
+          <a className={`${s.navItem} ${s.enrollmentLink}`} href="/brew/enrollment">
+            <Person20Regular /><Text>Brew 本人確認の事前準備</Text>
+          </a>
+        )}
       </nav>
       <main className={s.content}>{children}</main>
       <SoftphoneHost />

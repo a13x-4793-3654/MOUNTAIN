@@ -73,8 +73,9 @@ Vodka の Brew の申請・承認フローを MOUNTAIN に移した機能です�
 |---|---|
 | `/brew` | ログイン不要。申請時に UPN・姓・名を照合し、Brew 利用対象グループと有効な Entra アカウントであることを確認 |
 | `/brew/approvals` | Entra ID のサインインと Brew 承認グループ所属のみ。MOUNTAIN の利用権限・管理者権限・利用者レコードは不要 |
+| `/brew/enrollment` | 事前登録の準備ポータル。明示的な有効化、Entra サインイン、有効なアカウントと `BREW_IDENTITY_GROUP_ID` 所属が必要。MOUNTAIN の業務権限・利用者レコードは不要 |
 
-申請者は登録済みのメールアドレス／電話番号に届く確認コードを入力します。
+申請者は登録済みのメールアドレスまたは電話番号の**どちらか一方**に届く確認コードを入力します。
 新しい宛先の自由入力はできません。承認後の TAP は本人確認したブラウザの Cookie に紐づけて
 表示し、申請番号だけでは取得できません。申請・承認・暗号化した TAP は PostgreSQL に保存し、
 SharePoint は使用しません。
@@ -101,6 +102,7 @@ AD から Microsoft 365 へ同期される属性であっても、Graph の上�
 | 環境変数 | 既定値 | 説明 |
 |---|---|---|
 | `BREW_ENABLED` | `False` | 明示的に有効化するまで API は利用不可 |
+| `BREW_ENROLLMENT_ENABLED` | `False` | `/brew/enrollment` の準備案内と参照 API のみ有効化。`BREW_ENABLED=True`・有効な Brew 設定・`AUTH_MODE=entra` が前提。KYC・Face Check・自動 TAP 発行を有効化する設定ではない |
 | `BREW_ALLOW_SHARED_AUTH_APP` | `False` | SPA と API が同じアプリの場合、そのアプリを Brew でも共用することを明示的に許可。Graph・SPA・API のクライアント ID がすべて一致する場合のみ共用可能 |
 | `BREW_PUBLIC_ORIGIN` | 空 | 公開画面の HTTPS オリジン（例 `https://mountain.example.com`）。パスを含めず、ブラウザのアクセス元と一致させる |
 | `BREW_GRAPH_CLIENT_ID` | 空 | Graph アプリケーション権限を付与するサーバー専用アプリのクライアント ID |
@@ -123,7 +125,8 @@ AD から Microsoft 365 へ同期される属性であっても、Graph の上�
 で生成できます。出力を安全に保管し、ログ・Git・フロントエンドには含めないでください。
 
 1. `AUTH_MODE=entra` と既存の `ENTRA_TENANT_ID`・API／SPA クライアント ID・API スコープを設定します。
-   Brew 承認担当者も SPA/API の Enterprise Application にサインインできるよう割り当ててください。
+   Brew 承認担当者と事前登録ポータルの対象者も、SPA/API の Enterprise Application に
+   サインインできるよう割り当ててください。
    MOUNTAIN の利用者グループには追加する必要はありません。
    通常はサーバー専用の Graph アプリを使います。既存の SPA/API 共通アプリを共用する場合は、
    `BREW_ALLOW_SHARED_AUTH_APP=True` とし、`BREW_GRAPH_CLIENT_ID` に同じ ID を設定します。
@@ -131,7 +134,7 @@ AD から Microsoft 365 へ同期される属性であっても、Graph の上�
    共用しても `BREW_GRAPH_CLIENT_SECRET` はサーバー内だけで管理し、公開設定・フロントエンドに渡してはいけません。
    承認 API の委任スコープ・専用グループ・自己承認禁止は共用時も維持されます。
 2. 利用対象者と承認担当者をそれぞれの Brew グループに登録します。
-   承認用 API のトークンには委任スコープ `access_as_user` が必要です。
+   承認・事前登録ポータル用 API のトークンには委任スコープ `access_as_user` が必要です。
    Entra の認証方法ポリシーで対象ユーザーの TAP と単回使用を有効化します。
 3. Brew が使う Graph アプリに `User.Read.All`、`GroupMember.Read.All`、
    **`UserAuthMethod-TAP.ReadWrite.All`** のアプリケーション権限を付与し、
@@ -170,6 +173,43 @@ AD から Microsoft 365 へ同期される属性であっても、Graph の上�
    この設定がないと nginx の IP を全申請者が共有し、IP 単位の回数制限に達しやすくなります。
 6. 電話通知を使う場合は既存 ALPS の Brew API と dialplan を設定します。
    電話で読み上げるのは **6 桁の本人確認コードだけ**です。英数字の TAP はブラウザで受け取ります。
+
+**AU10TIX 事前登録ポータル（準備段階）**
+
+MOUNTAIN 内の `/brew/enrollment` は、将来の事前 KYC・Verified ID 発行に向けた
+**案内・参照専用**のポータルです。公開する場合は `BREW_ENROLLMENT_ENABLED=True` にして
+API を再起動します。既定は非表示・利用不可で、フロントの公開設定には表示可否だけを返します。
+このフラグを有効にしても、AU10TIX の利用契約や Face Check の課金設定は変更されません。
+
+サインイン後、`GET /api/brew/enrollment` が署名・発行者・対象 API・有効期限を検証した
+同一テナントのユーザートークンから `oid` を取得し、Graph で復旧対象グループへの所属と
+アカウントの有効性を毎回確認します。入力した UPN、復旧セッションの Cookie、
+管理者ロール、トークンのグループ表示だけでは代用できません。
+表示する Entra ID・UPN・名前は、この本人の Graph プロファイルに限定します。
+承認グループへの所属は必要なく、ポータルの利用によって承認権限や業務権限が付与されることもありません。
+`AUTH_MODE=dev` による認証省略は認めません。
+
+この段階の API は常に `stage=preparation`、`credential_status=unknown` を返します。
+実際の証明書の保有・登録状態は照会していないため、「未登録」「発行済み」とは判定しません。
+証明書仕様、Brew 連携の契約条件、料金の 3 項目は未確認と表示します。
+これは外部サービスの診断結果ではなく、この版で未確定・未実装の要件の案内です。
+Graph／認証の通信障害や対象外アカウントはエラーとして表示し、正常な準備状況に置き換えません。
+
+KYC 開始・Face Check・自動 TAP 発行の capability はすべて `false` です。
+これらを開始する書き込み API や結果を受け取るコールバックは実装していません。
+AU10TIX・Verified ID・Face Check の呼び出し、KYC に伴う送信や課金、本人確認書類・写真・
+証明書のアップロード／保存、アカウントとの紐づけ登録も行いません。
+ポータルの通信は既存の Entra サインインと Graph の本人・グループ照会のみで、
+本人情報の応答には `Cache-Control: no-store` など Brew 共通の保護を適用します。
+ポータルの参照は既存の復旧申請・OTP・承認状態を変更しません。
+
+今後の A 経路は「平常時に AU10TIX で KYC・写真付き Verified ID 発行・対象アカウントとの
+安全な紐づけ → 復旧時に証明書の再利用と Face Check → 条件を満たした場合に TAP 発行」です。
+AU10TIX は Microsoft Security Store 経由での購入を前提としますが、独自ポータルからの事前発行方法、
+発行元・写真クレーム・有効期限・失効・紐づけの仕様、再利用条件と料金は確定していません。
+Entra 標準の Account Recovery へ自動的に切り替えたり、直接 API 契約を追加したりする機能はありません。
+これらの条件を確定したうえで、外部連携は別段階で実装・有効化します。
+既存 B 経路の「電話 **または** メールの OTP → 人手承認 → TAP」と UPN メール除外は維持します。
 
 **電話の確認コード送信が 502 になる場合**
 

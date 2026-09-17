@@ -68,6 +68,11 @@ def public_config():
             "client_id": settings.entra_spa_client_id,
             "api_scope": scope,
         },
+        "brew": {
+            "enrollment_enabled": (
+                settings.brew_enabled and settings.brew_enrollment_enabled and settings.auth_mode == "entra"
+            ),
+        },
         "sip": {
             "wss_url": settings.sip_wss_url,
             "realm": settings.sip_realm,

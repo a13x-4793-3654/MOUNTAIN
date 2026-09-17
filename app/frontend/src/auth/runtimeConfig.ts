@@ -6,6 +6,7 @@ export interface RuntimeConfig {
   entra: { tenant_id: string; client_id: string; api_scope: string };
   sip: { wss_url: string; realm: string; stun: string; prefixes: string };
   cti_provider: string;
+  brew?: { enrollment_enabled: boolean };
 }
 
 const FALLBACK: RuntimeConfig = {
@@ -32,4 +33,8 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
 
 export function getRuntimeConfig(): RuntimeConfig {
   return _cfg ?? FALLBACK;
+}
+
+export function isBrewEnrollmentEnabled(config = getRuntimeConfig()): boolean {
+  return config.auth_enabled === true && config.brew?.enrollment_enabled === true;
 }

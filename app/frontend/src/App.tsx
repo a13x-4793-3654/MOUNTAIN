@@ -27,12 +27,14 @@ import Household from "./pages/Household";
 import Admin from "./pages/Admin";
 import BrewSupport from "./pages/BrewSupport";
 import BrewApprovals from "./pages/BrewApprovals";
+import BrewEnrollment from "./pages/BrewEnrollment";
 
 export default function App() {
   return (
     <Routes>
       <Route path="/brew" element={<BrewSupport />} />
       <Route path="/brew/approvals" element={<BrewApprovals />} />
+      <Route path="/brew/enrollment" element={<BrewEnrollment />} />
       <Route path="/*" element={<ProtectedApp />} />
     </Routes>
   );

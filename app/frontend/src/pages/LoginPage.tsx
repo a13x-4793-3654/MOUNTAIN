@@ -10,6 +10,7 @@ import {
 import { useMsal } from "@azure/msal-react";
 import Logo from "../components/Logo";
 import { loginRequest } from "../auth/msal";
+import { isBrewEnrollmentEnabled } from "../auth/runtimeConfig";
 
 const useStyles = makeStyles({
   root: {
@@ -39,7 +40,9 @@ const useStyles = makeStyles({
   err: { color: tokens.colorPaletteRedForeground1, fontSize: "12px" },
 });
 
-export default function LoginPage({ brewApproval = false }: { brewApproval?: boolean }) {
+export default function LoginPage({ purpose = "mountain" }: {
+  purpose?: "mountain" | "brewApproval" | "brewEnrollment";
+}) {
   const s = useStyles();
   const { instance } = useMsal();
   const [busy, setBusy] = useState(false);
@@ -63,7 +66,12 @@ export default function LoginPage({ brewApproval = false }: { brewApproval?: boo
       <div className={s.card}>
         <Logo size={48} />
         <span className={s.brand}>MOUNTAIN</span>
-        <Text className={s.sub}>{brewApproval ? "Brew 承認担当者のサインイン" : "債権・家計管理システム"}</Text>
+        <Text as={purpose === "brewEnrollment" ? "h1" : "span"} className={s.sub}>{purpose === "brewApproval" ? "Brew 承認担当者のサインイン"
+          : purpose === "brewEnrollment" ? "Brew 本人確認の事前準備にサインイン" : "債権・家計管理システム"}</Text>
+        {purpose === "brewEnrollment" && <Text className={s.sub}>
+          準備情報の確認のみです。KYC・Face Check・自動 TAP は利用できません。
+          Brew 復旧対象のご自身の会社アカウントを使用してください。MOUNTAIN の業務権限や承認者権限は不要です。
+        </Text>}
         {busy ? (
           <Spinner label="サインインしています…" />
         ) : (
@@ -71,10 +79,11 @@ export default function LoginPage({ brewApproval = false }: { brewApproval?: boo
             Microsoft 365 でサインイン
           </Button>
         )}
-        {err && <Text className={s.err}>{err}</Text>}
-        <Text className={s.sub}>{brewApproval ? "Brew 承認グループのアカウントを使用してください" : "会社のアカウントでログインしてください"}</Text>
+        {err && <Text className={s.err} role="alert">{err}</Text>}
+        <Text className={s.sub}>{purpose === "brewApproval" ? "Brew 承認グループのアカウントを使用してください" : "会社のアカウントでログインしてください"}</Text>
         <a href="/brew">パスワード再発行サポート（Brew）</a>
         <Text className={s.sub}>サインインできない方も利用できます</Text>
+        {purpose !== "brewEnrollment" && isBrewEnrollmentEnabled() && <a href="/brew/enrollment">本人確認の事前準備</a>}
       </div>
     </div>
   );

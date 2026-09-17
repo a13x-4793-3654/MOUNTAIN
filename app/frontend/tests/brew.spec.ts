@@ -1,5 +1,6 @@
 import { expect, test, Page } from "@playwright/test";
 import type { BrewSession } from "../src/api/brew";
+import { setMsalAccount } from "./helpers/msal";
 
 const contacts = [
   { id: "registered-mail", kind: "email" as const, label: "r***@example.test" },
@@ -8,7 +9,7 @@ const contacts = [
 const expires = () => new Date(Date.now() + 600000).toISOString();
 const apiUrl = /^https?:\/\/[^/]+\/api\//;
 
-async function mockBrew(page: Page, initial: BrewSession = { stage: "start" }) {
+async function mockBrew(page: Page, initial: BrewSession = { stage: "start" }, enrollmentEnabled = false) {
   let session = initial;
   let verificationFails = false;
   const calls: { path: string; body: unknown; headers: Record<string, string> }[] = [];
@@ -17,6 +18,11 @@ async function mockBrew(page: Page, initial: BrewSession = { stage: "start" }) {
     const path = new URL(request.url()).pathname;
     const body: unknown = request.method() === "POST" ? request.postDataJSON() : undefined;
     calls.push({ path, body, headers: request.headers() });
+    if (path === "/api/config" && enrollmentEnabled) return route.fulfill({ json: {
+      auth_enabled: true, brew: { enrollment_enabled: true },
+      entra: { tenant_id: "", client_id: "", api_scope: "" },
+      sip: { wss_url: "", realm: "", stun: "", prefixes: "" }, cti_provider: "simulator",
+    } });
     if (!path.startsWith("/api/brew/")) return route.fulfill({ status: 503, json: { detail: "MOUNTAIN unavailable" } });
     if (path.endsWith("/start")) session = { stage: "contact", contacts };
     if (path.endsWith("/send-code")) session = {
@@ -55,7 +61,7 @@ test("public recovery works without MOUNTAIN config, tokens, or user permissions
   api.set({ stage: "approved", request_id: "request-123", tap: "Test-TAP-123", tap_expires_at: expires() });
   await page.getByRole("button", { name: "申請状況を更新" }).click();
   await expect(page.getByLabel("あなたの TAP")).toHaveValue("Test-TAP-123");
-  expect(api.calls.every((c) => c.path.startsWith("/api/brew/"))).toBeTruthy();
+  expect(api.calls.every((c) => c.path === "/api/config" || c.path.startsWith("/api/brew/"))).toBeTruthy();
   expect(api.calls.every((c) => !c.headers.authorization)).toBeTruthy();
   expect(api.calls.filter((c) => c.body !== undefined).every((c) => c.headers["x-brew-request"] === "1")).toBeTruthy();
   expect(api.calls.find((c) => c.path.endsWith("/send-code"))?.body).toEqual({ contact_id: "registered-mail" });
@@ -142,6 +148,22 @@ test("backend failure is shown instead of a usable fallback form", async ({ page
   await expect(page.getByRole("button", { name: "再読み込み", exact: true })).toBeVisible();
 });
 
+test("optional enrollment navigation config does not block public recovery when unavailable", async ({ page }) => {
+  const api = await mockBrew(page);
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/config", async (route) => {
+    await waiting;
+    await route.fulfill({ status: 503, json: { detail: "設定を取得できません。" } });
+  });
+  await page.goto("/brew", { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("heading", { name: "アカウントを確認" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "本人確認の事前準備", exact: true })).toHaveCount(0);
+  expect(api.calls.some((call) => call.path === "/api/brew/session")).toBeTruthy();
+  expect(api.calls.every((call) => !call.headers.authorization)).toBeTruthy();
+  release();
+});
+
 test("a pending applicant resumes in the same browser without entering identity again", async ({ page }) => {
   const api = await mockBrew(page, { stage: "pending", request_id: "request-123", expires_at: expires() });
   await page.goto("/brew");
@@ -149,7 +171,7 @@ test("a pending applicant resumes in the same browser without entering identity 
   await page.reload();
   await expect(page.getByRole("heading", { name: "承認待ち" })).toBeVisible();
   await expect(page.getByLabel("ユーザー名（UPN）")).toHaveCount(0);
-  expect(api.calls.every((call) => call.path === "/api/brew/session")).toBeTruthy();
+  expect(api.calls.every((call) => call.path === "/api/config" || call.path === "/api/brew/session")).toBeTruthy();
 });
 
 test("expired verification permits resend but blocks code submission", async ({ page }) => {
@@ -255,21 +277,7 @@ test("signed-in Brew approver can decide without accessing MOUNTAIN auth or busi
   });
   await page.goto("/brew/approvals");
   await expect(page.getByText("Brew 承認担当者のサインイン")).toBeVisible();
-  // Keep the real MSAL provider and its event handling; substitute only the identity/token.
-  await page.evaluate(async () => {
-    const modulePath = "/src/auth/msal.ts";
-    const { getMsal } = await import(modulePath);
-    const msal = getMsal();
-    const account = {
-      homeAccountId: "brew-approver", localAccountId: "44444444-4444-4444-4444-444444444444",
-      environment: "login.windows.net", tenantId: "11111111-1111-1111-1111-111111111111",
-      username: "approver@example.test", name: "Brew 担当者",
-    };
-    msal.getAllAccounts = () => [account];
-    msal.getActiveAccount = () => account;
-    msal.acquireTokenSilent = async () => ({ accessToken: "browser-test-token" });
-    await msal.handleRedirectPromise("#brew-browser-test");
-  });
+  await setMsalAccount(page);
   await expect(page.getByRole("heading", { name: "Brew の申請・承認" })).toBeVisible();
   await page.getByRole("button", { name: "承認", exact: true }).click();
   await expect(page.getByText("本人と申請内容を確認しましたか", { exact: false })).toBeVisible();
@@ -280,3 +288,22 @@ test("signed-in Brew approver can decide without accessing MOUNTAIN auth or busi
   expect(calls.every((path) => path === "/api/config" || path.startsWith("/api/brew/"))).toBeTruthy();
   await expect(page.getByLabel("あなたの TAP")).toHaveCount(0);
 });
+
+for (const contact of contacts) {
+  test(`enrollment navigation leaves route B ${contact.kind} OTP and human approval usable without sign-in`, async ({ page }) => {
+    const api = await mockBrew(page, { stage: "contact", contacts }, true);
+    await page.goto("/brew");
+    await expect(page.getByRole("link", { name: "本人確認の事前準備", exact: true })).toBeVisible();
+    await expect(page.getByText("ユーザー名（UPN）と同じメールアドレスは表示されません。", { exact: false })).toBeVisible();
+    await page.getByRole("radio", { name: `${contact.kind === "phone" ? "電話" : "メール"}：${contact.label}` }).check();
+    await page.getByRole("button", { name: "確認コードを送信", exact: true }).click();
+    await page.getByLabel("6 桁の確認コード").fill("123456");
+    await page.getByRole("button", { name: "本人確認を完了し、承認を申請" }).click();
+    await expect(page.getByRole("heading", { name: "承認待ち" })).toBeVisible();
+    expect(api.calls.find((call) => call.path.endsWith("/send-code"))?.body).toEqual({ contact_id: contact.id });
+    expect(api.calls.every((call) => !call.headers.authorization)).toBeTruthy();
+    expect(api.calls.every((call) => call.path === "/api/config" || call.path.startsWith("/api/brew/"))).toBeTruthy();
+    expect(api.calls.some((call) => call.path === "/api/brew/enrollment")).toBeFalsy();
+    await expect(page.getByLabel("あなたの TAP")).toHaveCount(0);
+  });
+}

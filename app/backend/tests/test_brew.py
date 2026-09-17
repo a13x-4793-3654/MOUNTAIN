@@ -655,7 +655,7 @@ class FlowTests(FlowFixture, unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 404)
 
 
-class RouteTests(FlowFixture, unittest.TestCase):
+class RouteFixture(FlowFixture):
     def setUp(self):
         super().setUp()
         self.settings_patch = patch.object(routes, "settings", self.cfg)
@@ -675,6 +675,8 @@ class RouteTests(FlowFixture, unittest.TestCase):
         self.settings_patch.stop()
         super().tearDown()
 
+
+class RouteTests(RouteFixture, unittest.TestCase):
     def test_cookie_flags_and_no_store_all_responses(self):
         response = self.client.post("/api/brew/start", headers=self.headers,
                                     json={"upn": PROFILE["userPrincipalName"], "given_name": "Test", "surname": "Applicant"})
@@ -742,22 +744,25 @@ class RouteTests(FlowFixture, unittest.TestCase):
         jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
         jwk["kid"] = "brew-unit-test"
         now = utcnow()
-        claims = {**self.payload, "aud": CLIENT_ID, "iss": f"https://login.microsoftonline.com/{TENANT}/v2.0",
-                  "iat": now, "exp": now + timedelta(minutes=5)}
+        self.cfg.brew_enrollment_enabled = True
+        wrong_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         with patch.object(auth, "settings", self.cfg), patch.object(auth, "_get_jwks", return_value={"keys": [jwk]}):
-            good = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
-            response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + good})
-            self.assertEqual(response.status_code, 200)
-            for changed in ({"aud": "wrong-audience"}, {"iss": "https://evil.example.test"},
-                            {"exp": now - timedelta(minutes=1)}):
-                token = jwt.encode({**claims, **changed}, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
-                response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + token})
+            for path, oid in (("/api/brew/approvals", APPROVER), ("/api/brew/enrollment", APPLICANT)):
+                claims = {**self.payload, "oid": oid, "aud": CLIENT_ID,
+                          "iss": f"https://login.microsoftonline.com/{TENANT}/v2.0",
+                          "iat": now, "exp": now + timedelta(minutes=5)}
+                good = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+                response = self.client.get(path, headers={"Authorization": "Bearer " + good})
+                self.assertEqual(response.status_code, 200)
+                for changed in ({"aud": "wrong-audience"}, {"iss": "https://evil.example.test"},
+                                {"exp": now - timedelta(minutes=1)}):
+                    token = jwt.encode({**claims, **changed}, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+                    response = self.client.get(path, headers={"Authorization": "Bearer " + token})
+                    self.assertEqual(response.status_code, 401)
+                token = jwt.encode(claims, wrong_key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+                response = self.client.get(path, headers={"Authorization": "Bearer " + token})
                 self.assertEqual(response.status_code, 401)
-            wrong_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            token = jwt.encode(claims, wrong_key, algorithm="RS256", headers={"kid": "brew-unit-test"})
-            response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + token})
-            self.assertEqual(response.status_code, 401)
-        self.assertEqual(len(self.gateway.member_calls), 1)
+        self.assertEqual(self.gateway.member_calls, [(APPROVER, APPROVER_GROUP), (APPLICANT, IDENTITY_GROUP)])
 
     def test_approver_membership_has_no_admin_or_group_claim_bypass(self):
         self.gateway.member_allowed = False
@@ -844,9 +849,155 @@ class RouteTests(FlowFixture, unittest.TestCase):
         self.assertEqual(observed, ["192.0.2.45", "198.51.100.25", "10.23.1.5"])
 
 
+class EnrollmentRouteTests(RouteFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.brew_enrollment_enabled = True
+        self.payload = {**self.payload, "oid": APPLICANT}
+
+    def enrollment(self, **kwargs):
+        with patch.object(routes, "_verify_token", return_value=self.payload):
+            return self.client.get("/api/brew/enrollment",
+                                   headers={"Authorization": "Bearer enrollment-test-token"}, **kwargs)
+
+    def test_preparation_status_is_read_only_and_never_asserts_credential_registration(self):
+        with patch.object(self.engine, "connect", side_effect=AssertionError("No portal persistence")), \
+                patch.object(self.gateway, "profile", wraps=self.gateway.profile) as profile:
+            response = self.enrollment(params={"oid": APPROVER, "upn": ACTOR["upn"], "credential_status": "verified"})
+        self.assertEqual(response.status_code, 200)
+        profile.assert_called_once_with(APPLICANT)
+        self.assertEqual(response.json(), {
+            "stage": "preparation", "provider": "AU10TIX",
+            "account": {"oid": APPLICANT, "upn": PROFILE["userPrincipalName"], "name": PROFILE["displayName"]},
+            "credential_status": "unknown",
+            "capabilities": {"kyc_start": False, "face_check": False, "automatic_tap": False},
+            "requirements": [
+                {"code": "credential_specification", "status": "unconfirmed"},
+                {"code": "integration_contract", "status": "unconfirmed"},
+                {"code": "pricing", "status": "unconfirmed"},
+            ],
+        })
+        for key, value in SECURITY_HEADERS.items():
+            self.assertEqual(response.headers[key], value)
+        for value in (PROFILE["mail"], PROFILE["mobilePhone"], TAP):
+            self.assertNotIn(value, response.text)
+        self.assertNotIn("set-cookie", response.headers)
+        self.assertEqual(self.gateway.member_calls, [(APPLICANT, IDENTITY_GROUP)])
+        self.assert_no_portal_writes()
+
+    def assert_no_portal_writes(self):
+        self.assertEqual(self.gateway.otp_calls, [])
+        self.assertEqual(self.gateway.mail_calls, [])
+        self.assertEqual(self.gateway.tap_calls, 0)
+        with self.engine.connect() as cn:
+            for table in (workflows, audit, rates):
+                self.assertEqual(cn.execute(select(table)).all(), [])
+
+    def test_flag_and_existing_brew_configuration_fail_closed_before_graph_reads(self):
+        for change in ({"brew_enrollment_enabled": False}, {"brew_enabled": False},
+                       {"auth_mode": "dev"}, {"brew_secret_key": ""}, {"brew_identity_group_id": ""}):
+            with self.subTest(change=change), patch.object(
+                    routes, "settings", self.cfg.model_copy(update=change)), \
+                    patch.object(self.gateway, "profile") as profile:
+                response = self.enrollment()
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                profile.assert_not_called()
+        self.assertEqual(self.gateway.member_calls, [])
+        self.assert_no_portal_writes()
+
+    def test_bearer_authentication_cannot_be_replaced_by_recovery_cookie(self):
+        self.client.cookies.set(COOKIE_NAME, "not-a-user-identity")
+        for authorization in ("", "Basic enrollment-test-token", "Bearer"):
+            response = self.client.get("/api/brew/enrollment", headers={"Authorization": authorization})
+            self.assertEqual(response.status_code, 401)
+        with patch.object(routes, "_verify_token", side_effect=HTTPException(401, "認証の有効期限が切れています。")):
+            response = self.client.get("/api/brew/enrollment", headers={"Authorization": "Bearer expired"})
+            self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.gateway.member_calls, [])
+
+    def test_same_tenant_delegated_user_claims_are_required(self):
+        for change in ({"tid": str(uuid4())}, {"oid": "not-an-object-id"}, {"oid": None},
+                       {"tid": None}, {"scp": "other"}, {"scp": None},
+                       {"scp": ["access_as_user"]}, {"idtyp": "app"}, {"name": {"invalid": "claim"}}):
+            with self.subTest(change=change), patch.object(
+                    routes, "_verify_token", return_value={**self.payload, **change}):
+                response = self.client.get("/api/brew/enrollment", headers={"Authorization": "Bearer invalid"})
+                self.assertIn(response.status_code, (401, 403))
+                self.assertNotIn("account", response.json())
+                self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(self.gateway.member_calls, [])
+
+    def test_recovery_group_is_fresh_and_does_not_grant_approval_or_business_access(self):
+        self.payload.update(roles=["admin"], groups=[IDENTITY_GROUP, APPROVER_GROUP])
+        with patch.object(self.gateway, "member", side_effect=lambda oid, group: group == IDENTITY_GROUP):
+            self.assertEqual(self.enrollment().status_code, 200)
+            with patch.object(routes, "_verify_token", return_value=self.payload):
+                response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer applicant"})
+            self.assertEqual(response.status_code, 403)
+        self.gateway.member_allowed = False
+        with patch.object(self.gateway, "profile") as profile:
+            response = self.enrollment()
+            self.assertEqual(response.status_code, 403)
+            profile.assert_not_called()
+        self.assert_no_portal_writes()
+
+    def test_disabled_deleted_and_mismatched_graph_accounts_are_not_shown(self):
+        for person in (None, {**PROFILE, "accountEnabled": False},
+                       {**PROFILE, "accountEnabled": None}, {**PROFILE, "id": APPROVER}):
+            with self.subTest(person=person):
+                self.gateway.person = person
+                response = self.enrollment()
+                self.assertEqual(response.status_code, 403)
+                self.assertNotIn(PROFILE["userPrincipalName"], response.text)
+        self.assert_no_portal_writes()
+
+    def test_membership_and_profile_failures_are_explicit_sanitized_and_not_cached(self):
+        for method in ("member", "profile"):
+            with self.subTest(method=method), patch.object(
+                    self.gateway, method, side_effect=ProviderError("graph_" + method)):
+                with self.assertLogs("mountain.brew", level="WARNING"):
+                    response = self.enrollment()
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertNotIn("graph_", response.text)
+        self.assert_no_portal_writes()
+
+    def test_no_write_or_callback_can_enable_paid_operations(self):
+        for path in ("/api/brew/enrollment", "/api/brew/enrollment/start",
+                     "/api/brew/enrollment/verify", "/api/brew/enrollment/callback"):
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                with self.subTest(path=path, method=method):
+                    response = self.client.request(method, path, headers={
+                        **self.headers, "Authorization": "Bearer enrollment-test-token",
+                    }, json={"credential_status": "verified", "kyc_start": True,
+                             "face_check": True, "automatic_tap": True})
+                    self.assertIn(response.status_code, (404, 405))
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assert_no_portal_writes()
+
+    def test_cross_origin_reads_are_denied(self):
+        response = self.client.get("/api/brew/enrollment", headers={
+            "Authorization": "Bearer enrollment-test-token", "Origin": "https://evil.example.test",
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(self.gateway.member_calls, [])
+
+    def test_portal_does_not_change_existing_contact_verification_or_issue_tap(self):
+        request_id, token = self.pending()
+        before = self.row(request_id)
+        self.client.cookies.set(COOKIE_NAME, token)
+        self.assertEqual(self.enrollment().status_code, 200)
+        self.assertEqual(self.row(request_id), before)
+        self.assertEqual(self.service.session(token)["stage"], "pending")
+        self.assertEqual(self.gateway.tap_calls, 0)
+
+
 class ConfigAndGatewayTests(unittest.TestCase):
     def test_default_disabled_and_required_configuration(self):
         self.assertFalse(Settings(_env_file=None).brew_enabled)
+        self.assertFalse(Settings(_env_file=None).brew_enrollment_enabled)
         self.assertFalse(Settings(_env_file=None).brew_allow_shared_auth_app)
         self.assertEqual(configuration_errors(config()), [])
         for field, value in (("brew_secret_key", ""), ("brew_secret_key", "x" * 32),
@@ -865,6 +1016,21 @@ class ConfigAndGatewayTests(unittest.TestCase):
         self.assertTrue(configuration_errors(config(brew_approver_group_id=IDENTITY_GROUP)))
         self.assertTrue(configuration_errors(config(entra_group_admins=APPROVER_GROUP)))
         self.assertTrue(configuration_errors(config(entra_spa_client_id=CLIENT_ID)))
+
+    def test_public_config_exposes_only_the_portal_flag_not_provider_capabilities_or_secrets(self):
+        from app import main
+        for enabled, brew_enabled, auth_mode in (
+                (True, True, "entra"), (False, True, "entra"), (True, False, "entra"),
+                (True, True, "dev")):
+            cfg = config(brew_enrollment_enabled=enabled, brew_enabled=brew_enabled, auth_mode=auth_mode)
+            with self.subTest(enabled=enabled, brew_enabled=brew_enabled, auth_mode=auth_mode), \
+                    patch.object(main, "settings", cfg):
+                result = main.public_config()
+                self.assertEqual(result["brew"], {
+                    "enrollment_enabled": enabled and brew_enabled and auth_mode == "entra",
+                })
+                self.assertNotIn(cfg.brew_graph_client_secret, json.dumps(result))
+                self.assertNotIn(cfg.brew_secret_key, json.dumps(result))
 
     def test_shared_auth_app_requires_explicit_opt_in_and_matching_api(self):
         self.assertEqual(configuration_errors(config(

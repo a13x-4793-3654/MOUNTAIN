@@ -1,6 +1,7 @@
-import { ReactNode } from "react";
+import { ReactNode, useEffect, useState } from "react";
 import { Badge, makeStyles, tokens } from "@fluentui/react-components";
 import Logo from "./Logo";
+import { isBrewEnrollmentEnabled, loadRuntimeConfig } from "../auth/runtimeConfig";
 
 const useStyles = makeStyles({
   root: {
@@ -24,21 +25,35 @@ const useStyles = makeStyles({
   footer: { marginTop: "28px", lineHeight: "1.8", color: tokens.colorNeutralForeground2 },
 });
 
-export default function BrewShell({ children, approval = false }: { children: ReactNode; approval?: boolean }) {
+export default function BrewShell({ children, mode = "recovery" }: {
+  children: ReactNode;
+  mode?: "recovery" | "approval" | "enrollment";
+}) {
   const s = useStyles();
+  const [enrollmentEnabled, setEnrollmentEnabled] = useState(isBrewEnrollmentEnabled);
+  useEffect(() => {
+    if (mode !== "recovery") return;
+    let mounted = true;
+    // Discover optional navigation without delaying or authenticating public recovery.
+    void loadRuntimeConfig().then((config) => {
+      if (mounted) setEnrollmentEnabled(isBrewEnrollmentEnabled(config));
+    });
+    return () => { mounted = false; };
+  }, [mode]);
   return (
     <div className={s.root}>
       <header className={s.header}>
         <Logo size={28} />
         <span className={s.brand}>MOUNTAIN / Brew</span>
-        <Badge appearance="tint" color={approval ? "informative" : "success"}>
-          {approval ? "承認担当者専用" : "ログイン不要"}
+        <Badge appearance="tint" color={mode === "recovery" ? "success" : "informative"}>
+          {mode === "approval" ? "承認担当者専用" : mode === "enrollment" ? "準備のみ・要サインイン" : "ログイン不要"}
         </Badge>
         <nav className={s.links} aria-label="Brew ナビゲーション">
-          <a href="/">{approval ? "MOUNTAIN" : "ログイン画面へ戻る"}</a>
-          <a href={approval ? "/brew" : "/brew/approvals"}>
-            {approval ? "申請画面" : "承認担当者はこちら"}
+          <a href="/">{mode === "recovery" ? "ログイン画面へ戻る" : "MOUNTAIN"}</a>
+          <a href={mode === "recovery" ? "/brew/approvals" : "/brew"}>
+            {mode === "recovery" ? "承認担当者はこちら" : "申請画面"}
           </a>
+          {enrollmentEnabled && mode !== "enrollment" && <a href="/brew/enrollment">本人確認の事前準備</a>}
         </nav>
       </header>
       <main className={s.main}>

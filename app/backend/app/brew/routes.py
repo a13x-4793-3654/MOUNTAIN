@@ -41,12 +41,12 @@ def get_service() -> BrewService:
     return BrewService(engine, settings)
 
 
-def require_approver(request: Request, service: BrewService = Depends(get_service)) -> dict:
+def authenticated_brew_user(request: Request, missing_detail: str) -> dict:
     require_enabled()
     authorization = request.headers.get("Authorization", "")
     scheme, _, token = authorization.partition(" ")
     if scheme.casefold() != "bearer" or not token:
-        raise HTTPException(401, "承認操作には Entra ID のユーザー認証が必要です。")
+        raise HTTPException(401, missing_detail)
     payload = _verify_token(token)
     try:
         oid = str(UUID(payload["oid"]))
@@ -58,19 +58,42 @@ def require_approver(request: Request, service: BrewService = Depends(get_servic
             or "access_as_user" not in payload["scp"].split()
             or payload.get("idtyp") == "app"):
         raise HTTPException(403, "同一テナントの access_as_user 権限を持つユーザートークンが必要です。")
+    upn = payload.get("preferred_username") or payload.get("upn") or payload.get("unique_name") or ""
+    name = payload.get("name") or upn or oid
+    if not isinstance(upn, str) or not isinstance(name, str):
+        raise HTTPException(401, "ユーザーの認証情報が正しくありません。")
+    return {"oid": oid, "upn": upn[:320], "name": name[:256]}
+
+
+def require_approver(request: Request, service: BrewService = Depends(get_service)) -> dict:
+    actor = authenticated_brew_user(request, "承認操作には Entra ID のユーザー認証が必要です。")
     try:
-        allowed = service.gateway.member(oid, settings.brew_approver_group_id)
+        allowed = service.gateway.member(actor["oid"], settings.brew_approver_group_id)
     except ProviderError as exc:
         logger.warning("Brew approver membership unavailable operation=%s", exc.operation)
         raise HTTPException(503, "現在、承認者グループへの所属を確認できません。時間を置いて再度お試しください。") from None
     if not allowed:
         raise HTTPException(403, "Brew 承認者グループへの所属が必要です。")
     # No users query, auto-provisioning, roles, administrator override or development bypass.
-    upn = payload.get("preferred_username") or payload.get("upn") or payload.get("unique_name") or ""
-    name = payload.get("name") or upn or oid
-    if not isinstance(upn, str) or not isinstance(name, str):
-        raise HTTPException(401, "ユーザーの認証情報が正しくありません。")
-    return {"oid": oid, "upn": upn[:320], "name": name[:256]}
+    return actor
+
+
+def require_enrollee(request: Request, service: BrewService = Depends(get_service)) -> dict:
+    if not settings.brew_enrollment_enabled:
+        raise HTTPException(503, "本人確認の事前登録ポータルは無効になっています。")
+    actor = authenticated_brew_user(request, "事前登録ポータルには Entra ID のサインインが必要です。")
+    try:
+        allowed = service.gateway.member(actor["oid"], settings.brew_identity_group_id)
+        if not allowed:
+            raise HTTPException(403, "Brew の復旧対象グループへの所属が必要です。")
+        profile = service.gateway.profile(actor["oid"])
+    except ProviderError as exc:
+        logger.warning("Brew enrollment identity unavailable operation=%s", exc.operation)
+        raise HTTPException(503, "現在、事前登録の対象アカウントを確認できません。時間を置いて再度お試しください。") from None
+    if not profile or profile["id"] != actor["oid"] or profile.get("accountEnabled") is not True:
+        raise HTTPException(403, "このアカウントでは事前登録ポータルを利用できません。")
+    return {"oid": profile["id"], "upn": profile["userPrincipalName"],
+            "name": profile.get("displayName") or profile["userPrincipalName"]}
 
 
 class BrewRoute(APIRoute):
@@ -126,6 +149,32 @@ class DecisionBody(Body):
         return self
 
 
+class EnrollmentAccount(BaseModel):
+    oid: UUID
+    upn: str
+    name: str
+
+
+class EnrollmentCapabilities(BaseModel):
+    kyc_start: Literal[False] = False
+    face_check: Literal[False] = False
+    automatic_tap: Literal[False] = False
+
+
+class EnrollmentRequirement(BaseModel):
+    code: Literal["credential_specification", "integration_contract", "pricing"]
+    status: Literal["unconfirmed"] = "unconfirmed"
+
+
+class EnrollmentStatus(BaseModel):
+    stage: Literal["preparation"] = "preparation"
+    provider: Literal["AU10TIX"] = "AU10TIX"
+    account: EnrollmentAccount
+    credential_status: Literal["unknown"] = "unknown"
+    capabilities: EnrollmentCapabilities = Field(default_factory=EnrollmentCapabilities)
+    requirements: list[EnrollmentRequirement]
+
+
 def cookie(request: Request) -> str | None:
     return request.cookies.get(COOKIE_NAME)
 
@@ -139,6 +188,16 @@ def client_ip(request: Request) -> str:
 @router.get("/session")
 def session(request: Request, service: BrewService = Depends(get_service)):
     return service.session(cookie(request))
+
+
+@router.get("/enrollment", response_model=EnrollmentStatus)
+def enrollment(account: dict = Depends(require_enrollee)):
+    # No issuance, credential lookup or callback is available in this preparation phase.
+    return EnrollmentStatus(account=EnrollmentAccount(**account), requirements=[
+        EnrollmentRequirement(code="credential_specification"),
+        EnrollmentRequirement(code="integration_contract"),
+        EnrollmentRequirement(code="pricing"),
+    ])
 
 
 @router.post("/start")
