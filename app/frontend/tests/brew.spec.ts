@@ -75,6 +75,41 @@ test("a reloaded verification session can resend only a registered contact", asy
   expect(api.calls.find((c) => c.path.endsWith("/send-code"))?.body).toEqual({ contact_id: "registered-phone" });
 });
 
+test("a contact policy change clears the removed selection and explains the code invalidation", async ({ page }) => {
+  const api = await mockBrew(page, {
+    stage: "verify", contacts, contact_label: contacts[0].label, otp_expires_at: expires(),
+  });
+  await page.goto("/brew");
+  await page.getByRole("radio", { name: contacts[0].label }).check();
+  api.set({
+    stage: "contact", contacts: [contacts[1]],
+    reason: "UPN と同じメールアドレスは確認先に利用できません。別の登録済み連絡先を選択してください。",
+  });
+  await page.route("**/api/brew/verify", (route) =>
+    route.fulfill({ status: 400, json: { detail: "登録済みの連絡先を選択してください。" } }));
+  await page.getByLabel("6 桁の確認コード").fill("123456");
+  await page.getByRole("button", { name: "本人確認を完了し、承認を申請" }).click();
+  await expect(page.getByRole("heading", { name: "確認コードの送信先" })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "UPN と同じメールアドレス" })).toBeVisible();
+  await expect(page.getByRole("radio", { name: `電話：${contacts[1].label}` })).toBeChecked();
+  await expect(page.getByRole("radio", { name: contacts[0].label, exact: false })).toHaveCount(0);
+  await expect(page.getByLabel("6 桁の確認コード")).toHaveCount(0);
+  await page.getByRole("button", { name: "確認コードを送信", exact: true }).click();
+  expect(api.calls.find((c) => c.path.endsWith("/send-code"))?.body).toEqual({ contact_id: "registered-phone" });
+});
+
+test("a policy change with no remaining contacts disables sending and allows restarting", async ({ page }) => {
+  await mockBrew(page, {
+    stage: "contact", contacts: [],
+    reason: "UPN と同じメールアドレスは確認先に利用できません。別の登録済み連絡先を選択してください。",
+  });
+  await page.goto("/brew");
+  await expect(page.getByRole("alert")).toContainText("UPN");
+  await expect(page.getByText("利用できる連絡先がありません。IT 管理者に連絡してください。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "確認コードを送信", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "最初の画面に戻る" })).toBeEnabled();
+});
+
 test("OTP lockout is visible and does not leave an active verification form", async ({ page }) => {
   const api = await mockBrew(page, {
     stage: "verify", contacts, contact_label: contacts[0].label, otp_expires_at: expires(),

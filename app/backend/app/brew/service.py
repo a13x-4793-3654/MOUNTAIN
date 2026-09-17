@@ -47,6 +47,12 @@ def row_dict(row) -> dict:
     return result
 
 
+def exclude_upn_email(contacts: list[dict], upn: str) -> list[dict]:
+    upn = normalize_upn(upn)
+    return [item for item in contacts
+            if item["kind"] != "email" or normalize_upn(item["value"]) != upn]
+
+
 def registered_contacts(profile: dict, phone_enabled: bool) -> list[dict]:
     result, seen = [], set()
     email_values = [profile.get("mail")] + (profile.get("otherMails") or [])
@@ -71,7 +77,7 @@ def registered_contacts(profile: dict, phone_enabled: bool) -> list[dict]:
             if (kind, identity) not in seen:
                 result.append({"id": secrets.token_urlsafe(12), "kind": kind, "label": label, "value": value})
                 seen.add((kind, identity))
-    return result
+    return exclude_upn_email(result, profile.get("userPrincipalName") or "")
 
 
 class BrewService:
@@ -164,6 +170,19 @@ class BrewService:
             return None
         row = row_dict(found)
         self._expire(cn, row, utcnow())
+        if row["stage"] in {"contact", "verify"} and row["profile_enc"]:
+            # Apply the contact policy to sessions opened before this deployment as well.
+            profile = self._profile(row)
+            contacts = exclude_upn_email(profile["contacts"], profile["userPrincipalName"])
+            if contacts != profile["contacts"]:
+                profile["contacts"] = contacts
+                self._change(cn, row, profile_enc=self.secrets.encrypt(profile))
+                if row["contact_id"] and not any(item["id"] == row["contact_id"] for item in contacts):
+                    self._change(cn, row, stage="contact", contact_id=None, otp_hash=None,
+                                 otp_expires_at=None,
+                                 reason="UPN と同じメールアドレスは確認先に利用できません。"
+                                        "別の登録済み連絡先を選択してください。")
+                self._audit(cn, row, "contact_policy_updated")
         return row
 
     def _profile(self, row: dict) -> dict:

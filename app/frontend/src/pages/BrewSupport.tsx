@@ -123,7 +123,7 @@ export default function BrewSupport() {
   };
   const stage = session?.stage;
   const step = stage === "start" ? 0 : stage === "contact" ? 1 : stage === "verify" ? 2 : 3;
-  const selected = contactId
+  const selected = session?.contacts?.find((contact) => contact.id === contactId)?.id
     || session?.contacts?.find((contact) => contact.label === session.contact_label)?.id
     || session?.contacts?.[0]?.id
     || "";
@@ -172,7 +172,7 @@ export default function BrewSupport() {
         {session?.notification_warning && (
           <MessageBar intent="warning"><MessageBarBody>{session.notification_warning}</MessageBarBody></MessageBar>
         )}
-        {session?.stage === "verify" && session.reason && session.reason !== error && (
+        {(session?.stage === "contact" || session?.stage === "verify") && session.reason && session.reason !== error && (
           <MessageBar intent="error" role="alert"><MessageBarBody>{session.reason}</MessageBarBody></MessageBar>
         )}
         {!session && !error && <Spinner label="申請状況を確認しています…" />}
@@ -206,6 +206,7 @@ export default function BrewSupport() {
             <h2 className={s.heading}>確認コードの送信先</h2>
             <p className={s.sub}>
               利用できる連絡先を選択してください。登録済みの宛先にのみ送信できます。
+              ユーザー名（UPN）と同じメールアドレスは表示されません。
               電話を選ぶと音声通話で確認コードをお知らせします。
             </p>
             <RadioGroup aria-label="登録済みの連絡先" value={selected}

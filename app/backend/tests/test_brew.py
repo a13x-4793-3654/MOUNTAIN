@@ -217,6 +217,70 @@ class FlowTests(FlowFixture, unittest.TestCase):
         self.assertIsNotNone(self.row()["otp_hash"])
         self.assertNotIn(self.gateway.otp_calls[0][1], self.row()["otp_hash"])
 
+    def test_start_excludes_upn_email_from_both_mail_fields(self):
+        self.gateway.person["mail"] = " Applicant@Example.Test "
+        self.gateway.person["otherMails"] = ["APPLICANT@EXAMPLE.TEST", "backup@example.test"]
+        result, token = self.start()
+        self.assertEqual([item["label"] for item in result["contacts"]], ["b***@example.test"])
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.assertEqual(self.gateway.otp_calls[0][0]["value"], "backup@example.test")
+
+    def test_upn_email_only_does_not_create_recovery_session(self):
+        self.gateway.person.update(mail=PROFILE["userPrincipalName"],
+                                   otherMails=[" APPLICANT@EXAMPLE.TEST "])
+        with self.assertRaises(HTTPException) as caught:
+            self.start()
+        self.assertEqual(caught.exception.status_code, 400)
+        with self.engine.begin() as cn:
+            self.assertEqual(cn.execute(select(workflows)).all(), [])
+
+    def test_legacy_upn_email_and_issued_code_are_invalidated_without_resetting_limits(self):
+        result, token = self.start()
+        profile = self.service.secrets.decrypt(self.row()["profile_enc"])
+        hidden = {"id": "legacy-upn-contact", "kind": "email", "label": "a***@example.test",
+                  "value": " APPLICANT@EXAMPLE.TEST "}
+        profile["contacts"].insert(0, hidden)
+        self.change(profile_enc=self.service.secrets.encrypt(profile), stage="verify",
+                    contact_id=hidden["id"], otp_attempts=2, send_count=1,
+                    last_sent_at=utcnow() - timedelta(seconds=61),
+                    otp_hash=self.service.secrets.digest("otp", self.row()["id"] + ":123456"),
+                    otp_expires_at=utcnow() + timedelta(minutes=5))
+        restarted = BrewService(self.engine, self.cfg, self.gateway)
+        refreshed = restarted.session(token)
+        self.assertEqual(refreshed["stage"], "contact")
+        self.assertEqual(refreshed["contacts"], result["contacts"])
+        self.assertIn("UPN", refreshed["reason"])
+        self.assertNotIn("contact_label", refreshed)
+        self.assertNotIn("otp_expires_at", refreshed)
+        self.assertIsNone(self.row()["otp_hash"])
+        self.assertEqual(self.row()["send_count"], 1)
+        self.assertEqual(self.row()["otp_attempts"], 2)
+        self.assertEqual(restarted.verify(token, self.ip, "123456")["stage"], "contact")
+        with self.assertRaises(HTTPException) as caught:
+            restarted.send_code(token, self.ip, hidden["id"])
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(self.gateway.otp_calls, [])
+        restarted.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.assertEqual(self.row()["send_count"], 2)
+        self.assertEqual(self.gateway.otp_calls[0][0]["value"], "registered@example.test")
+        with self.engine.begin() as cn:
+            events = cn.execute(select(audit).where(audit.c.event == "contact_policy_updated")).all()
+        self.assertEqual(len(events), 1)
+
+    def test_legacy_policy_update_preserves_allowed_contact_code_and_ids(self):
+        result, token = self.start()
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        before = self.row()
+        profile = self.service.secrets.decrypt(before["profile_enc"])
+        profile["contacts"].append({"id": "legacy-upn-contact", "kind": "email",
+                                    "label": "a***@example.test", "value": PROFILE["userPrincipalName"]})
+        self.change(profile_enc=self.service.secrets.encrypt(profile))
+        refreshed = self.service.session(token)
+        self.assertEqual(refreshed["stage"], "verify")
+        self.assertEqual(refreshed["contacts"], result["contacts"])
+        self.assertEqual(self.row()["otp_hash"], before["otp_hash"])
+        self.assertEqual(self.service.verify(token, self.ip, self.gateway.otp_calls[0][1])["stage"], "pending")
+
     def test_five_incorrect_attempts_lock_only_workflow(self):
         result, token = self.start()
         self.service.send_code(token, self.ip, result["contacts"][0]["id"])
@@ -837,6 +901,21 @@ class ConfigAndGatewayTests(unittest.TestCase):
         phone = next(item for item in contacts if item["kind"] == "phone")
         self.assertEqual(phone["label"], "***5678")
         self.assertFalse(any(item["kind"] == "phone" for item in registered_contacts(PROFILE, False)))
+
+    def test_upn_email_filter_preserves_distinct_addresses_and_registered_phones(self):
+        profile = {**PROFILE, "userPrincipalName": " Applicant@Example.Test ",
+                   "mail": "applicant@example.test",
+                   "otherMails": ["APPLICANT@EXAMPLE.TEST", "backup@example.test",
+                                  " BACKUP@example.test ", "applicant+backup@example.test"],
+                   "businessPhones": ["03-1234-5678"],
+                   "otherTelephone": ["03-1111-2222"], "otherMobile": ["090-1111-2222"]}
+        contacts = registered_contacts(profile, True)
+        self.assertEqual([item["value"] for item in contacts], [
+            "backup@example.test", "applicant+backup@example.test",
+            PROFILE["mobilePhone"], "03-1234-5678",
+        ])
+        self.assertEqual([item["kind"] for item in contacts], ["email", "email", "phone", "phone"])
+        self.assertEqual(len({item["id"] for item in contacts}), len(contacts))
 
     def test_graph_and_pbx_wire_contracts_without_network(self):
         cfg = config(brew_freepbx_api_url="https://pbx.example.test/api.php",

@@ -79,6 +79,25 @@ Vodka の Brew の申請・承認フローを MOUNTAIN に移した機能です�
 表示し、申請番号だけでは取得できません。申請・承認・暗号化した TAP は PostgreSQL に保存し、
 SharePoint は使用しません。
 
+**連絡先の取得元**
+
+| 確認先 | Microsoft Graph の取得属性 | 注意点 |
+|---|---|---|
+| メール | `mail`、`otherMails` | 前後の空白と大文字小文字を無視して UPN と一致する値は、表示・確認コード送信の対象から除外 |
+| 電話 | `mobilePhone`、`businessPhones` | PBX 連携が設定されている場合だけ表示。AD の `mobile`・`telephoneNumber` は対応する Entra 属性へ同期された後に利用可能 |
+
+AD の「その他」に登録する `otherTelephone`・`otherMobile`、自宅電話などは直接取得していません。
+AD から Microsoft 365 へ同期される属性であっても、Graph の上記 2 属性に現れるとは限りません。
+`businessPhones` は配列型ですが、Graph の仕様上、設定可能な番号は 1 件です。
+追加番号も復旧先として扱うには、対象属性を確定し、管理者だけが変更できる同期属性や
+読み取り専用 AD 連携の取得元を別途設計する必要があります。認証方法に登録された電話番号も別管理です。
+参考：[Graph user の属性](https://learn.microsoft.com/graph/api/resources/user?view=graph-rest-1.0)、
+[Entra Connect の同期属性](https://learn.microsoft.com/entra/identity/hybrid/connect/reference-connect-sync-attributes-synchronized)。
+
+修正前に開始した未認証の申請にも UPN メールの除外を適用します。その宛先向けの確認コードは無効化し、
+別の宛先を選び直しますが、送信回数・誤入力回数・再送待機時間はリセットしません。
+既に本人確認・承認を終えた履歴は変更しません。代替の連絡先がない利用者は管理窓口で登録を行ってください。
+
 | 環境変数 | 既定値 | 説明 |
 |---|---|---|
 | `BREW_ENABLED` | `False` | 明示的に有効化するまで API は利用不可 |
@@ -151,6 +170,23 @@ SharePoint は使用しません。
    この設定がないと nginx の IP を全申請者が共有し、IP 単位の回数制限に達しやすくなります。
 6. 電話通知を使う場合は既存 ALPS の Brew API と dialplan を設定します。
    電話で読み上げるのは **6 桁の本人確認コードだけ**です。英数字の TAP はブラウザで受け取ります。
+
+**電話の確認コード送信が 502 になる場合**
+
+`/api/brew/send-code` は PBX の通信・HTTP 応答・JSON 応答の検証に失敗すると 502 を返します。
+502 だけでは AMI や外線発信の障害とは断定できません。API のログの
+`Brew OTP delivery failed` と `operation=pbx_otp` を確認し、次の順に切り分けます。
+
+1. **MOUNTAIN API の実行環境から** `BREW_FREEPBX_API_URL` の DNS・接続・TLS を確認します。
+   証明書の期限・ホスト名・中間証明書を確認し、更新後はその URL の TLS 終端へ新しい証明書を適用して
+   必要なサービスを再読み込みします。証明書ファイルの更新だけでは、古い証明書が配信され続ける場合があります。
+   `BREW_FREEPBX_VERIFY_TLS=False` にして回避しないでください。
+2. 認証キーなしで PBX API を開いたときの **401 は正常な認証拒否**です。
+   TLS と HTTP の到達確認には使えますが、API キーの一致・AMI 接続・実際の電話着信の確認にはなりません。
+3. PBX 側で API キー、AMI の接続・認証・Originate 権限、dialplan、外線プレフィックス、
+   登録番号の形式が外線ルートに一致することを確認します。API キー・OTP・宛先・応答本文を診断ログに出力しないでください。
+4. 復旧後は本人の操作で確認コードを送信し、着信とコード入力を確認します。失敗した送信も回数に含まれるため、
+   60 秒の再送待機と回数制限を守り、診断スクリプトから自動で発信を繰り返さないでください。
 
 **運用・移行上の注意**
 
