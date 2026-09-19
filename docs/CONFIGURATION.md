@@ -174,12 +174,12 @@ AD から Microsoft 365 へ同期される属性であっても、Graph の上�
 6. 電話通知を使う場合は既存 ALPS の Brew API と dialplan を設定します。
    電話で読み上げるのは **6 桁の本人確認コードだけ**です。英数字の TAP はブラウザで受け取ります。
 
-**AU10TIX 事前登録ポータル（準備段階）**
+**1Kosmos 事前登録ポータル（準備段階）**
 
 MOUNTAIN 内の `/brew/enrollment` は、将来の事前 KYC・Verified ID 発行に向けた
 **案内・参照専用**のポータルです。公開する場合は `BREW_ENROLLMENT_ENABLED=True` にして
 API を再起動します。既定は非表示・利用不可で、フロントの公開設定には表示可否だけを返します。
-このフラグを有効にしても、AU10TIX の利用契約や Face Check の課金設定は変更されません。
+このフラグを有効にしても、1Kosmos の利用契約や Face Check の課金設定は変更されません。
 
 サインイン後、`GET /api/brew/enrollment` が署名・発行者・対象 API・有効期限を検証した
 同一テナントのユーザートークンから `oid` を取得し、Graph で復旧対象グループへの所属と
@@ -189,23 +189,56 @@ API を再起動します。既定は非表示・利用不可で、フロント�
 承認グループへの所属は必要なく、ポータルの利用によって承認権限や業務権限が付与されることもありません。
 `AUTH_MODE=dev` による認証省略は認めません。
 
-この段階の API は常に `stage=preparation`、`credential_status=unknown` を返します。
+この段階の API は常に `stage=preparation`、`provider=1Kosmos`、`credential_status=unknown` を返します。
 実際の証明書の保有・登録状態は照会していないため、「未登録」「発行済み」とは判定しません。
 証明書仕様、Brew 連携の契約条件、料金の 3 項目は未確認と表示します。
 これは外部サービスの診断結果ではなく、この版で未確定・未実装の要件の案内です。
+Security Store の購入・サブスクリプション有効化と、MOUNTAIN からの独自連携は別です。
+「未確認」はサブスクリプションが未有効化という意味ではなく、この API は契約状態を照会しません。
 Graph／認証の通信障害や対象外アカウントはエラーとして表示し、正常な準備状況に置き換えません。
+API とフロントエンドは一緒に更新してください。旧プロバイダーの応答や有効な操作を含む応答を受け取った場合は、
+フロントエンドが形式エラーとして扱い、アカウント情報や操作ボタンを表示しません。
 
 KYC 開始・Face Check・自動 TAP 発行の capability はすべて `false` です。
 これらを開始する書き込み API や結果を受け取るコールバックは実装していません。
-AU10TIX・Verified ID・Face Check の呼び出し、KYC に伴う送信や課金、本人確認書類・写真・
+1Kosmos・Verified ID・Face Check の呼び出し、KYC に伴う送信や課金、本人確認書類・写真・
 証明書のアップロード／保存、アカウントとの紐づけ登録も行いません。
 ポータルの通信は既存の Entra サインインと Graph の本人・グループ照会のみで、
 本人情報の応答には `Cache-Control: no-store` など Brew 共通の保護を適用します。
 ポータルの参照は既存の復旧申請・OTP・承認状態を変更しません。
 
-今後の A 経路は「平常時に AU10TIX で KYC・写真付き Verified ID 発行・対象アカウントとの
-安全な紐づけ → 復旧時に証明書の再利用と Face Check → 条件を満たした場合に TAP 発行」です。
-AU10TIX は Microsoft Security Store 経由での購入を前提としますが、独自ポータルからの事前発行方法、
+**1Kosmos の契約有効化後に確認する事項**
+
+Microsoft Security Store のサブスクリプションが有効でも、この準備画面から KYC を開始することはできません。
+1Kosmos の担当者と、購入済み契約での独自ポータル連携の利用権、IDV の有効化、
+本人確認の開始 URL／API と認証方式を確認してください。公開されているサンプルの手順だけで
+購入済みプランの利用権や追加契約の必要性を断定しません。
+
+1Kosmos の連携資料では、AdminX の Verification Flows で本人確認の流れを設定し、
+確認後に Verified ID を Authenticator に保存して、Entra の Presentation Request で提示する構成が案内されています。
+今回の用途では **KYC with Selfie** を前提に検討し、写真・生体確認のない Document Verification Only で代用しません。
+サンプルには 1Kosmos 側のユーザー登録とメール／OTP の手順があるため、会社アカウントにサインインできない
+新規利用者でも利用できる招待・連絡経路を別途確認する必要があります。
+秘密情報はフロントエンド・ログ・リポジトリに含めません。
+
+プラン名に Free Trial が含まれていても、無料枠・単価・再利用時の課金が確認できたとは扱いません。
+1Kosmos の料金と Face Check の料金・利用資格は分けて確認してください。
+参照: [1Kosmos Verified ID 連携](https://www.1kosmos.com/platform/resources/integrations/microsoft-entra-verified-id)、
+[発行・提示の設定手順](https://docs.1kosmos.com/identity-verification/verifiable-credentials/setting-up-microsoft-verified-id-integration)。
+
+**今後の初回登録・復旧（未実装）**
+
+初回登録は、作成済み Entra アカウントに対する管理者発行の招待を入口にする計画です。
+「1Kosmos で KYC → Verified ID を Authenticator に保存 → 提示と Face Check →
+MOUNTAIN 内のビデオ本人確認 → 管理者承認 → 一回限りの TAP → 初回サインイン・認証方法登録」とします。
+ビデオ本人確認は、管理者と申請者が参加し、申請者の映像が有効な状態で **連続60秒以上**が必要です。
+待機時間は含めず、切断・退室・映像停止で0秒に戻します。60秒経過だけでは自動承認せず、
+本人確認を行った管理者が承認します。サーバー側の通話証跡を承認条件とし、
+ブラウザのタイマーや「実施済み」の申告だけでは代用しない設計です。
+これらの招待・通話・承認処理はこの版にはなく、現在のポータルの Entra サインイン要件も緩和しません。
+
+登録後の A 経路は「対象アカウントと安全に紐づけた証明書の再利用と Face Check →
+条件を満たした場合に自動 TAP 発行」です。独自ポータルからの事前発行方法、
 発行元・写真クレーム・有効期限・失効・紐づけの仕様、再利用条件と料金は確定していません。
 Entra 標準の Account Recovery へ自動的に切り替えたり、直接 API 契約を追加したりする機能はありません。
 これらの条件を確定したうえで、外部連携は別段階で実装・有効化します。

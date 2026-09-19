@@ -863,11 +863,13 @@ class EnrollmentRouteTests(RouteFixture, unittest.TestCase):
     def test_preparation_status_is_read_only_and_never_asserts_credential_registration(self):
         with patch.object(self.engine, "connect", side_effect=AssertionError("No portal persistence")), \
                 patch.object(self.gateway, "profile", wraps=self.gateway.profile) as profile:
-            response = self.enrollment(params={"oid": APPROVER, "upn": ACTOR["upn"], "credential_status": "verified"})
+            response = self.enrollment(params={
+                "oid": APPROVER, "upn": ACTOR["upn"], "credential_status": "verified", "provider": "AU10TIX",
+            })
         self.assertEqual(response.status_code, 200)
         profile.assert_called_once_with(APPLICANT)
         self.assertEqual(response.json(), {
-            "stage": "preparation", "provider": "AU10TIX",
+            "stage": "preparation", "provider": "1Kosmos",
             "account": {"oid": APPLICANT, "upn": PROFILE["userPrincipalName"], "name": PROFILE["displayName"]},
             "credential_status": "unknown",
             "capabilities": {"kyc_start": False, "face_check": False, "automatic_tap": False},

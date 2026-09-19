@@ -14,7 +14,7 @@ const config: RuntimeConfig = {
   brew: { enrollment_enabled: true },
 };
 const preparation: BrewEnrollment = {
-  stage: "preparation", provider: "AU10TIX",
+  stage: "preparation", provider: "1Kosmos",
   account: { oid: testAccount.localAccountId, upn: "own-account@example.test", name: "本人の表示名（API）" },
   credential_status: "unknown",
   capabilities: { kyc_start: false, face_check: false, automatic_tap: false },
@@ -118,7 +118,13 @@ test("eligible self account is read-only with unknown credential status, unconfi
   await expect(page.getByText("準備のみ・要サインイン", { exact: true })).toBeVisible();
   await expect(page.getByText("不明・確認不可", { exact: true })).toBeVisible();
   await expect(page.getByText("未確認", { exact: true })).toHaveCount(3);
+  await expect(page.getByRole("region", { name: "証明書（Verified ID）の状態" })).toContainText("1Kosmos");
+  await expect(page.getByRole("region", { name: "利用開始前に確認が必要な事項" }))
+    .toContainText("サブスクリプションが未有効化という意味ではありません");
+  await expect(page.getByRole("listitem").filter({ hasText: "将来の初回承認（未提供）" }))
+    .toContainText("連続60秒以上");
   await expect(page.getByRole("listitem").filter({ hasText: "将来のルート A（未提供）" })).toBeVisible();
+  await expect(page.getByText("AU10TIX", { exact: false })).toHaveCount(0);
   await expect(page.getByText("未登録", { exact: false })).toHaveCount(0);
   await expect(page.getByRole("textbox")).toHaveCount(0);
   await expect(page.locator('input[type="file"]')).toHaveCount(0);
@@ -178,6 +184,22 @@ test("network and invalid preparation responses fail closed and can be retried",
   api.set(preparation);
   await page.getByRole("button", { name: "再試行", exact: true }).click();
   await expect(page.getByRole("heading", { name: "ご自身のアカウント" })).toBeVisible();
+});
+
+test("stale AU10TIX responses are rejected until the 1Kosmos enrollment API is available", async ({ page }) => {
+  const api = await mockEnrollment(page);
+  api.set({ ...preparation, provider: "AU10TIX" });
+  await signIn(page);
+  await expect(page.getByRole("alert")).toContainText("準備情報の形式を確認できませんでした。");
+  await expect(page.getByRole("heading", { name: "ご自身のアカウント" })).toHaveCount(0);
+  for (const operation of operations) {
+    await expect(page.getByRole("button", { name: operation, exact: true })).toHaveCount(0);
+  }
+  api.set(preparation);
+  await page.getByRole("button", { name: "再試行", exact: true }).click();
+  await expect(page.getByRole("region", { name: "証明書（Verified ID）の状態" })).toContainText("1Kosmos");
+  expect(api.calls.every((call) => call.method === "GET")).toBeTruthy();
+  expect(api.external).toEqual([]);
 });
 
 test("refresh clears previous own-account data while loading and on failure", async ({ page }) => {

@@ -168,7 +168,7 @@ class EnrollmentRequirement(BaseModel):
 
 class EnrollmentStatus(BaseModel):
     stage: Literal["preparation"] = "preparation"
-    provider: Literal["AU10TIX"] = "AU10TIX"
+    provider: Literal["1Kosmos"] = "1Kosmos"
     account: EnrollmentAccount
     credential_status: Literal["unknown"] = "unknown"
     capabilities: EnrollmentCapabilities = Field(default_factory=EnrollmentCapabilities)

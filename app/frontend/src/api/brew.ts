@@ -39,7 +39,7 @@ export interface BrewApproval {
 
 export interface BrewEnrollment {
   stage: "preparation";
-  provider: "AU10TIX";
+  provider: "1Kosmos";
   account: { oid: string; upn: string; name: string };
   credential_status: "unknown";
   capabilities: { kyc_start: false; face_check: false; automatic_tap: false };
