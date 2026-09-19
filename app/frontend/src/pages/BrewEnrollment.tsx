@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState } from "react";
 import { InteractionStatus } from "@azure/msal-browser";
 import { useIsAuthenticated, useMsal } from "@azure/msal-react";
 import {
@@ -7,6 +7,7 @@ import {
 import BrewShell from "../components/BrewShell";
 import LoginPage from "./LoginPage";
 import { getRuntimeConfig, isBrewEnrollmentEnabled } from "../auth/runtimeConfig";
+import { useActiveAccountIdentity } from "../auth/useActiveAccountIdentity";
 import { BrewApiError, BrewEnrollment as Enrollment, brewErrorMessage, brewRequest } from "../api/brew";
 
 const useStyles = makeStyles({
@@ -70,16 +71,7 @@ function EnrollmentAuthGate() {
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState("");
   const [sessionVersion, setSessionVersion] = useState(0);
-  const subscribe = useCallback((notify: () => void) => {
-    const id = instance.addEventCallback(notify);
-    return () => { if (id) instance.removeEventCallback(id); };
-  }, [instance]);
-  const getIdentity = useCallback(() => {
-    const account = instance.getActiveAccount() ?? instance.getAllAccounts()[0];
-    return account ? JSON.stringify([account.homeAccountId, account.localAccountId, account.tenantId]) : "";
-  }, [instance]);
-  // Active-account changes may not change MSAL's accounts array.
-  const identity = useSyncExternalStore(subscribe, getIdentity);
+  const identity = useActiveAccountIdentity();
 
   const signOut = async () => {
     setSigningOut(true);

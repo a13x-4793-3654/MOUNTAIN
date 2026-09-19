@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     brew_freepbx_default_caller_id: str = "Brew"
     brew_freepbx_verify_tls: bool = True
     brew_tap_minutes: int = 10
+    # Enables monitor schema/admin status only; collection runs in a separate worker.
+    emergency_monitor_enabled: bool = False
     # dev モードで操作者として扱う既定ユーザー（seedの管理者）。
     dev_user_id: str = "00000000-0000-0000-0000-000000000001"
 

@@ -160,9 +160,9 @@ export interface ContractDetail {
   files: ContractFile[];
 }
 
-export async function getJson<T>(url: string): Promise<T> {
+export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const headers = await authHeaders({ Accept: "application/json" });
-  const res = await fetch(url, { headers });
+  const res = await fetch(url, { headers, signal });
   if (!res.ok) {
     throw new Error(`API ${res.status}: ${url}`);
   }

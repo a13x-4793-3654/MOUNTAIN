@@ -31,6 +31,8 @@ services:
       ENTRA_GROUP_ADMINS: ${ENTRA_GROUP_ADMINS:-}
       ENTRA_ADMIN_UPNS: ${ENTRA_ADMIN_UPNS:-}
       ENTRA_AUTO_PROVISION: ${ENTRA_AUTO_PROVISION:-True}
+      # Only schema/admin status. Reader/sender credentials belong to the separate worker.
+      EMERGENCY_MONITOR_ENABLED: ${EMERGENCY_MONITOR_ENABLED:-False}
       # Brew: 公開の申請画面と独立した承認グループ。未設定では無効。
       BREW_ENABLED: ${BREW_ENABLED:-False}
       BREW_ENROLLMENT_ENABLED: ${BREW_ENROLLMENT_ENABLED:-False}

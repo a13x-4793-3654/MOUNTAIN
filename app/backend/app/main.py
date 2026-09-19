@@ -5,6 +5,8 @@ from sqlalchemy import text
 from .config import settings
 from .auth import get_current_user, require_admin, require_screen, enforce_action
 from .db import engine
+from .emergency_monitor.routes import router as emergency_monitor_router, health_router as emergency_monitor_health_router
+from .emergency_monitor.schema import ensure_monitor_schema
 from .brew.routes import (
     router as brew_router, BrewSecurityMiddleware, brew_http_exception_handler, start_brew, stop_brew,
 )
@@ -157,12 +159,18 @@ app.include_router(
 )
 # 管理画面は管理者のみ（ユーザー・ロール・区分・監査ログの管理）
 app.include_router(admin.router, dependencies=[Depends(require_admin)])
+app.include_router(emergency_monitor_router, dependencies=[Depends(require_admin)])
+app.include_router(emergency_monitor_health_router)
 
 
 @app.on_event("startup")
 async def _startup_provision_and_scheduler() -> None:
     """起動時：①本番導入用の土台データを自動セットアップ（空DBのみ・冪等）
     ②DF専用のモックデータ自動初期化スケジューラを開始（無効時は何もしない）。"""
+    if settings.emergency_monitor_enabled:
+        if settings.auth_mode != "entra" or settings.mock_reset_enabled:
+            raise RuntimeError("Emergency monitoring requires Entra authentication and no mock reset")
+        ensure_monitor_schema(engine)
     # Brew migrations/expiry run independently of baseline provisioning and its skip flag.
     app.state.brew_cleanup = await start_brew()
     # ① 土台データ（区分・権限・アナウンス定義・システム利用者）を必要なら流し込む。

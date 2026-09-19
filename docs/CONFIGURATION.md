@@ -13,6 +13,7 @@ MOUNTAIN 配下の各コンポーネントで使用する設定値を一覧化�
   - [データベース / CORS](#データベース--cors)
   - [認証（Entra ID）](#認証entra-id)
   - [Brew（サインイン復旧サポート）](#brewサインイン復旧サポート)
+  - [緊急アカウント監視](#緊急アカウント監視)
   - [SIP / WebRTC ソフトフォン](#sip--webrtc-ソフトフォン)
   - [capis 連携（FreePBX 自作 API）](#capis-連携freepbx-自作-api)
   - [CTI ドライバ](#cti-ドライバ)
@@ -281,6 +282,162 @@ Entra 標準の Account Recovery へ自動的に切り替えたり、直接 API 
   申請後は同じブラウザを使用してください。「最初の画面に戻る」はセッションの終了であり、承認済み TAP の失効操作ではありません。
 - 旧 SharePoint の申請履歴・保留中申請を自動移行する機能はありません。切り替え前に旧申請を処理するか、
   対象者に MOUNTAIN からの再申請を案内してください。Vodka 側の旧機能の停止は別途行ってください。
+
+### 緊急アカウント監視
+
+**既定は無効です。コードの配置や証明書の登録だけでは継続監視は開始されません。**
+本番専用の `emergency-monitor` ワーカーが300秒間隔で収集し、PostgreSQL にイベント・通知履歴を1年間保存します。
+Web API、Brew の申請処理、DF の初期化スケジューラとは独立して動作します。
+アカウント停止、認証方法変更、TAP 発行、条件付きアクセス変更は行いません。
+
+#### 収集範囲と通知の意味
+
+- Microsoft Graph v1.0 の `auditLogs/signIns` が提供する対象ユーザーの対話型サインイン
+  （成功・失敗）と、`auditLogs/directoryAudits` の関連イベントを収集します。
+  ディレクトリ監査は対象ユーザーによる操作、対象リソース、変更属性の構造化された旧値・新値の
+  対象ID/UPNへの明示的な参照を確認します。対象IDフィルターだけでは漏れる参照を拾うため、
+  時間範囲を指定してテナントの監査を取得し、無関係なイベントはメモリ上で除外します。
+- **非対話型サインインの網羅は保証しません。** 対象ユーザーへの参照がないテナント全体の
+  ポリシー変更もこの監視だけでは検出できません。
+  `AuditLog.Read.All` はテナント全体への読み取り権限であり、ユーザーフィルターは認可境界ではありません。
+- 最初は過去24時間を収集し、その後も遅着ログのために重複範囲を取得します。
+  初回から通知を有効にすると、既存の過去イベントも通知対象になります。起動前に宛先と対象期間を確認してください。
+  有限の再取得範囲より遅れて到着したログや、Entra側の保持期限を過ぎたログの復元は保証しません。
+  5分間隔は実行間隔であり、Entra側の遅延を含む「5分以内の通知保証」ではありません。
+- イベントIDで重複排除し、イベント保存と送信待ち登録を同じトランザクションで行います。
+  ページ途中の失敗や再起動ではチェックポイントから再開し、全ページ完了前に収集成功とは判定しません。
+  生の監査応答、アクセストークン、署名アサーション、秘密鍵はDBやログに保存しません。
+- メール宛先と **Teamsチャネルのメールアドレス** に別々の送信要求を作成します。
+  一方の失敗で他方の結果を失わない構成ですが、両方とも Exchange の配送基盤に依存します。
+  Teams URL、Webhook URL、配布リスト経由のチャネル指定は使用しません。
+- Graph `sendMail` の HTTP 202 を **送信受付** と記録します。メール受信・Teamsへの表示完了ではありません。
+  通信切断や受付後のDB更新前の停止では結果が不明となり、再試行で重複する可能性があります。
+  ローカルの重複排除は外部サービスとの exactly-once 配送を保証しません。
+  メール不達通知、Teams側の送信者制限、チャネルへの実表示は別途確認してください。
+
+#### 分離する資格情報
+
+| 用途 | 設定・権限 |
+| --- | --- |
+| 監査取得アプリ | 専用 Entra アプリ、証明書認証、アプリケーション権限 `AuditLog.Read.All` のみ |
+| 通知アプリ | 別の Entra アプリ・別鍵。Exchange Online Application RBAC の `Application Mail.Send` を送信元メールボックス1件に限定 |
+| DB ワーカー | APIと同じDB内の監視専用テーブルだけに DML 権限を持つログイン。業務/Brewテーブルやスキーマ作成権限は不要 |
+| API / ブラウザー | APIの既存DB接続で管理者向け状態を参照。監視・通知の秘密鍵をマウントせず、ブラウザーへ資格情報を返さない |
+
+監査取得用にメール送信権限を追加しません。緊急アカウント自体や Brew の TAP/リセット資格情報も使用しません。
+通知アプリにはスコープなしの Entra `Mail.Send` を付与しないでください。
+Entra側の許可と Exchange Application RBAC は**加算**されるため、広い許可を残してスコープを追加しても制限になりません。
+Exchange のスコープは「送信元」を限定します。「送信先」の限定はアプリ構成によるもので、同じ認可制限ではありません。
+
+通知用アプリの構成は承認を得た管理者が次の順で行います。既存アプリの権限は変更しません。
+
+1. 既存の送信元を `Get-EXOMailbox` で確認し、メールボックスの種別、主SMTPアドレス、
+   `ExternalDirectoryObjectId` を確定します。連絡先や配布グループを送信元として扱いません。
+2. シングルテナントの通知専用アプリとサービスプリンシパルを作成します。
+   新しい秘密鍵は本番ホストで生成し、組織のCAで発行した公開証明書だけをアプリへ登録します。
+   秘密鍵を作業端末、ソース管理、ブラウザーへ持ち出しません。監査取得用の既存鍵も流用しません。
+3. Exchangeの `New-ServicePrincipal` にクライアントIDと **Enterprise ApplicationのオブジェクトID**
+   を登録します。App RegistrationのオブジェクトIDとの取り違えを避けてください。
+4. `ExternalDirectoryObjectId` の完全一致等で対象メールボックス1件だけの Management Scope を作成し、
+   `New-ManagementRoleAssignment` で `Application Mail.Send` をそのスコープ付きで割り当てます。
+   フィルターのプレビュー結果がちょうど1件であることを確認してください。
+5. `Test-ServicePrincipalAuthorization` で送信元の許可と別メールボックスの拒否を確認します。
+   このコマンドは Entra 側の追加許可を評価しないため、広い Entra 許可がないことも別途確認します。
+   反映には最大2時間程度のキャッシュ影響があり、テストコマンドの成功だけで実APIの反映を断定しません。
+6. Teamsでチャネルメール機能の有効化と送信者制限を確認し、承認された試験メールで
+   通常の受信先とチャネルの実表示をそれぞれ確認します。202だけで試験完了にしません。
+
+#### 設定値
+
+| 環境変数 | 既定値 | 内容 |
+| --- | --- | --- |
+| `EMERGENCY_MONITOR_ENABLED` | `False` | APIの監視スキーマ準備とワーカー収集の明示的な有効化 |
+| `EMERGENCY_MONITOR_ENVIRONMENT` | `disabled` | 稼働時は明示的に `production`。DFで有効にしない |
+| `EMERGENCY_MONITOR_DATABASE_URL` | 空 | 監視テーブルだけにアクセスできる PostgreSQL ワーカー接続 |
+| `EMERGENCY_MONITOR_TENANT_ID` | 空 | 監視するテナントID |
+| `EMERGENCY_MONITOR_TARGET_USER_ID` | 空 | 対象ユーザーの不変な Entra オブジェクトID |
+| `EMERGENCY_MONITOR_TARGET_UPN` | 空 | 表示と監査内の明示的なUPN参照の照合用。対象IDの代用ではない |
+| `EMERGENCY_MONITOR_READER_CLIENT_ID` | 空 | 監査取得専用アプリのクライアントID |
+| `EMERGENCY_MONITOR_READER_CERTIFICATE_PATH` / `EMERGENCY_MONITOR_READER_PRIVATE_KEY_PATH` | Composeで設定 | コンテナー内の取得用証明書・秘密鍵 |
+| `EMERGENCY_MONITOR_NOTIFICATIONS_ENABLED` | `False` | 実メール送信を明示的に有効化 |
+| `EMERGENCY_MONITOR_SENDER_CLIENT_ID` | 空 | 監査取得アプリとは別の送信専用クライアントID |
+| `EMERGENCY_MONITOR_SENDER_CERTIFICATE_PATH` / `EMERGENCY_MONITOR_SENDER_PRIVATE_KEY_PATH` | Composeで設定 | コンテナー内の送信用証明書・秘密鍵 |
+| `EMERGENCY_MONITOR_MAIL_FROM` | 空 | RBACで許可された送信元1件 |
+| `EMERGENCY_MONITOR_EMAIL_TO` | 空 | 通常の通知先1件 |
+| `EMERGENCY_MONITOR_TEAMS_EMAIL_TO` | 空 | Teamsの［メールアドレスを取得］で得た宛先1件 |
+| `EMERGENCY_MONITOR_HOST_CREDENTIALS_DIR` | `/etc/mountain-emergency-monitor/credentials` | ホスト上の監視専用資格情報ディレクトリ。既存ディレクトリのみ読み取り専用マウント |
+| `EMERGENCY_MONITOR_UID` / `EMERGENCY_MONITOR_GID` | `65532` | 実行UID/GID。この用途に予約し、他用途と共用しない |
+
+ワーカーは `EMERGENCY_MONITOR_` 環境変数だけを読み、APIの `.env` 全体や `BREW_*` の秘密を継承しません。
+API自身は `AUTH_MODE=entra`、`MOCK_RESET_ENABLED=False` が必要です。
+同じ監視DBを別テナント・別対象のチェックポイントとして再利用しないでください。
+
+#### 展開と停止
+
+既存本番の変更と競合しないように、事前の構成確認・バックアップ・承認を行い、差分だけを適用します。
+ソースツリーや `.env`、Compose全体の上書きはしません。
+
+APIの `EMERGENCY_MONITOR_ENABLED=True` による起動時に、既存ボリュームでも
+監視用スキーマを冪等に準備します。`AUTO_PROVISION_ENABLED` や `BREW_ENABLED` とは独立しています。
+APIのDB接続には作成権限が必要ですが、ワーカーは初期化済みの監視テーブルにだけDML権限を付与します。
+APIのスキーマ準備を先に完了してからワーカーを起動してください。
+対象テーブルは `monitor_state`、`monitor_sources`、`monitor_events`、
+`monitor_notifications`、`monitor_notification_attempts` の5件です。
+接続先DBのCONNECT、対象スキーマのUSAGEと、この5テーブルの
+SELECT / INSERT / UPDATE / DELETEだけを与え、既存の業務ロールを継承させないでください。
+
+資格情報ディレクトリ内は `client.cert.pem` / `client.key.pem` が監査取得用、
+`sender.cert.pem` / `sender.key.pem` が通知用です。
+秘密鍵が既に root:root の `0600` で保管されていても、UID 65532 のワーカーが読める状態とは限りません。
+**権限変更は別途承認して実施**し、専用GIDのみにディレクトリの参照（例：root:専用GID `0750`）と
+必要なファイルの読み取り（例：root:専用GID `0640`）を許可してください。
+world-readable化、ホストの秘密鍵ディレクトリ全体のマウント、API/webへの鍵の追加は行いません。
+CAの更新手順と期限管理も必要です。ワーカーが証明書を自動発行・更新することはありません。
+
+`app` ディレクトリで、設定と送信試験の承認がそろってから追加構成を使用します。
+既存の `docker compose up -d` だけではこのワーカーは追加されません。
+
+```text
+docker compose -f docker-compose.yml -f docker-compose.monitor.yml --profile emergency-monitor up -d --build emergency-monitor
+```
+
+追加ファイルは明示列挙した環境変数だけを渡し、資格情報を読み取り専用でマウントします。
+非root実行、読み取り専用ルートFS、capability削除、権限昇格禁止で稼働します。
+管理画面の「緊急アカウント監視」で最終収集成功と通知履歴を確認してください。
+画面の設定は参照専用で、秘密や有効化をブラウザーから変更する機能はありません。
+
+停止するときは同じComposeファイル指定で `stop emergency-monitor` を実行します。
+フラグだけ変更しても起動中のプロセスの環境は変わりません。
+通知停止時のキュー扱いを確認し、意図せず過去の通知を大量再送しないようにしてください。
+通知無効中に新たに収集したイベントには送信待ちを作成せず、後から有効化しても遡って通知を作成しません。
+無効化前に作成済みの送信待ちは保存され、再有効化で再開します。保存済みの宛先は自動変更しません。
+送信は最大8回まで試行し、恒久的な拒否はその時点で失敗にします。
+失敗済みの履歴がある場合、資格情報を直しただけでその通知が再送されるわけではありません。
+管理者による原因調査と個別の再送判断が必要です。この版には画面からの再送操作はありません。
+
+#### 外部の停止監視
+
+`GET /api/health/emergency-monitor` は個人情報を含まない簡易ヘルスを返します。
+全収集元が新鮮で通知処理も劣化していない場合だけHTTP 200、それ以外は503です。
+無効・未初期化・収集未完了も正常として扱いません。詳細と履歴は管理者専用の
+`GET /api/admin/emergency-monitor` で確認します。
+既存の `/api/health` が応答していても、監視ワーカーが正常とは限りません。
+長時間の中断や継続カーソルの失効で過去の収集範囲が確認できない場合、その警告と期間開始を管理画面に残します。
+現在の収集が復旧すれば最終収集成功は更新され、過去の警告と現在の鮮度は別々に表示します。
+ヘルスの200は現在の収集・通知処理の状態であり、過去の未確認期間の解消を意味しません。
+
+外部サービスに新しいヘルスの到達性、認証プロキシの扱い、HTTPステータスの監視を設定し、
+実際のワーカー停止で異常を検出できることを確認してください。
+同じホスト/DB/ネットワークの障害はワーカー自身では通知できません。
+メール送信の受付後の不達も、このヘルスだけでは検知できません。
+
+Power Automateフロー、Azure Monitorの課金リソースはこの構成では作成しません。
+既存のEntraログ利用資格、Exchangeメールボックス、オンプレミスの容量・保守が前提で、
+運用全体が無条件に無料という意味ではありません。
+
+参考：[signIns v1.0](https://learn.microsoft.com/graph/api/signin-list?view=graph-rest-1.0)、
+[Exchange Application RBAC](https://learn.microsoft.com/exchange/permissions-exo/application-rbac)、
+[Teamsチャネルへのメール](https://support.microsoft.com/en-us/teams/teams-channels/send-an-email-to-a-channel-in-microsoft-teams)。
 
 ### SIP / WebRTC ソフトフォン
 
