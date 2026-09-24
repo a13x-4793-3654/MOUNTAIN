@@ -57,6 +57,7 @@ interface WriteCall { path: string; body: MutationBody; headers: Record<string, 
 interface MockOptions {
   admin?: boolean;
   operator?: boolean;
+  userStatus?: number;
   ownUserId?: string;
   selfError?: number;
   selfService?: boolean;
@@ -109,7 +110,7 @@ async function mockDirectory(page: Page, options: MockOptions = {}) {
     } });
     if (path === "/api/auth/me") return route.fulfill({ json: {
       id: actorId, display_name: "Directory Admin", user_principal_name: "admin@example.test", mail: null,
-      is_admin: options.admin ?? true, status: 1, permissions: ["screen.home"], cti_ext_num: null, cti_password: null,
+      is_admin: options.admin ?? true, status: options.userStatus ?? 0, permissions: ["screen.home"], cti_ext_num: null, cti_password: null,
       roles: (options.operator ?? options.admin ?? true) ? ["directory_operator"] : [],
     } });
     if (path === "/api/auth/login") return route.fulfill({ json: {} });
@@ -1074,6 +1075,27 @@ test("v2 operator without administrator role can manage users; admin alone only 
   expect(admin.calls.some((path) => /\/directory\/(users|operations|self)/.test(path))).toBe(false);
 });
 
+test("directory menus and pages follow MOUNTAIN user status: 0 is active, 1 suspended and 2 retired are not", async ({ page }) => {
+  await mockDirectory(page, { admin: true, operator: true, userStatus: 0 });
+  await page.goto("/account/password");
+  const nav = page.locator("nav");
+  await expect(page.getByRole("heading", { name: "自分の AD パスワードを変更" })).toBeVisible();
+  for (const label of ["Active Directory", "AD 変更申請・承認", "自分の AD パスワード"])
+    await expect(nav.getByText(label, { exact: true })).toBeVisible();
+  for (const userStatus of [1, 2]) {
+    await page.unrouteAll();
+    await mockDirectory(page, { admin: true, operator: true, userStatus });
+    for (const path of ["/directory", "/directory/approvals", "/account/password"]) {
+      await page.goto(path);
+      await expect(page.getByText("この画面を表示する権限がありません")).toBeVisible();
+      for (const label of ["Active Directory", "AD 変更申請・承認", "自分の AD パスワード"])
+        await expect(nav.getByText(label, { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "自分の AD パスワードを変更" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "ユーザーを検索", exact: true })).toHaveCount(0);
+    }
+  }
+});
+
 test("v2 ordinary active user changes own password with exact three fields and clears them before awaiting", async ({ page }) => {
   const api = await mockDirectory(page, { admin: false, operator: false, delayWrite: true, outcome: "failed" });
   const consoleMessages: string[] = [];
@@ -1532,7 +1554,7 @@ test("v2 changing the signed-in Entra actor discards the reviewed token and conf
   await page.getByRole("checkbox", { name: "最新の現在値・変更内容・DC を確認し、承認して実行します" }).check();
   await page.route("**/api/auth/me", (route) => route.fulfill({ json: {
     id: secondId, display_name: "Changed Approver", user_principal_name: "changed@example.test", mail: null,
-    status: 1, is_admin: true, roles: [], permissions: ["screen.home"], cti_ext_num: null, cti_password: null,
+    status: 0, is_admin: true, roles: [], permissions: ["screen.home"], cti_ext_num: null, cti_password: null,
   } }));
   const reloaded = page.waitForEvent("load");
   await page.evaluate(async () => {

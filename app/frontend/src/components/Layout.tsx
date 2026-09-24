@@ -137,8 +137,9 @@ export default function Layout({ children }: { children: ReactNode }) {
 
   // 画面アクセス権のあるメニューだけを表示（管理者はすべて表示）
   const items = NAV.filter((n) => {
-    if (n.directoryAccess) return me?.status === 1 && (!!me.is_admin || (me.roles?.includes("directory_operator") ?? false));
-    if (n.activeOnly) return me?.status === 1;
+    // users.status: 0 = active, 1 = suspended, 2 = retired.
+    if (n.directoryAccess) return me?.status === 0 && (!!me.is_admin || (me.roles?.includes("directory_operator") ?? false));
+    if (n.activeOnly) return me?.status === 0;
     if (n.adminOnly) return !!me?.is_admin;
     if (!n.perm) return true;
     return can(n.perm);
