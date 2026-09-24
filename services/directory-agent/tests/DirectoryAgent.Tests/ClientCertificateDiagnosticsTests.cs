@@ -42,7 +42,24 @@ public sealed class ClientCertificateDiagnosticsTests
         Assert.Equal(X509RevocationFlag.ExcludeRoot, chain.ChainPolicy.RevocationFlag);
         Assert.Equal(X509VerificationFlags.NoFlag, chain.ChainPolicy.VerificationFlags);
         Assert.Equal(TimeSpan.FromSeconds(10), chain.ChainPolicy.UrlRetrievalTimeout);
-        Assert.Contains(chain.ChainPolicy.ApplicationPolicy.Cast<Oid>(), oid => oid.Value == "1.3.6.1.5.5.7.3.2");
+        Assert.Single(chain.ChainPolicy.ApplicationPolicy.Cast<Oid>(), oid => oid.Value == "1.3.6.1.5.5.7.3.2");
+    }
+
+    [Fact]
+    public void ChainAlreadyBuiltBySslStreamForClientAuthIsAccepted()
+    {
+        // SslStream requests clientAuth and builds the chain before the Kestrel callback runs.
+        using var certificate = AuthAndApiTests.Certificate();
+        using var chain = TrustedChain(certificate);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;
+        chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+        chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2"));
+        Assert.True(chain.Build(certificate));
+        using var logs = new CaptureLogger();
+        Assert.True(ClientCertificateDiagnostics.Validate(certificate, chain, SslPolicyErrors.None,
+            [CertificateTrust.Fingerprint(certificate)], logs));
+        Assert.Empty(logs.Entries);
+        Assert.Single(chain.ChainPolicy.ApplicationPolicy.Cast<Oid>(), oid => oid.Value == "1.3.6.1.5.5.7.3.2");
     }
 
     [Theory]

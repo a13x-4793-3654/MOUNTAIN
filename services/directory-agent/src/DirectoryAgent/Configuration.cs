@@ -123,7 +123,9 @@ public static class CertificateTrust
         chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;
         chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
         chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
-        chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2"));
+        // SslStream already requests clientAuth; Windows reports NotValidForUsage when the OID is duplicated.
+        if (!chain.ChainPolicy.ApplicationPolicy.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.2"))
+            chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2"));
         chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(10);
         return chain.Build(certificate) || Reject(ClientCertificateRejectionReason.ChainBuildFailed);
     }
