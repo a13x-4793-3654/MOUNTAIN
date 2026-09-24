@@ -21,6 +21,7 @@ const approvalLabels: Record<ApprovalStatus, string> = {
 };
 const approvalStatuses: ApprovalStatus[] = ["pending", "processing", "succeeded", "failed", "unknown", "rejected", "cancelled", "stale", "expired"];
 const timestamp = (value: string | null) => value ? new Date(value).toLocaleString("ja-JP") : "—";
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 function sameChanges(left: AttributeChange[], right: AttributeChange[]): boolean {
   const canonical = (changes: AttributeChange[]) => JSON.stringify(changes.map((change) => ({
     name: change.name.toLowerCase(), values: change.values, flags: change.security_descriptor_flags ?? null,
@@ -148,10 +149,17 @@ function ApprovalDetail({ requestId, access, listRevision, onChanged }: {
   }, [requestId, revision, listRevision, me?.id, access.can_approve]);
   useEffect(() => {
     if (!review?.review_expires_at) return;
-    const remaining = Date.parse(review.review_expires_at) - Date.now();
-    const timer = setTimeout(() => {
+    const expiry = Date.parse(review.review_expires_at);
+    const expire = () => {
       invalidateReview(); setError("最新確認の期限が切れました。新しい DC 情報で再確認してください。");
-    }, Math.max(0, Number.isFinite(remaining) ? remaining : 0));
+    };
+    let timer: ReturnType<typeof setTimeout>;
+    // Browsers wrap delays above 2^31-1 ms to a signed 32-bit value, which can fire immediately.
+    const arm = () => {
+      const remaining = Number.isFinite(expiry) ? expiry - Date.now() : 0;
+      timer = remaining > MAX_TIMER_DELAY_MS ? setTimeout(arm, MAX_TIMER_DELAY_MS) : setTimeout(expire, Math.max(0, remaining));
+    };
+    arm();
     return () => clearTimeout(timer);
   }, [review]);
   const pending = request?.id === requestId && request.status === "pending" && Date.parse(request.expires_at) > Date.now();

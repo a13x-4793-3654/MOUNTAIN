@@ -1286,6 +1286,20 @@ test("v2 admin without operator can self approve only the latest reviewed DC and
   expect(api.calls.some((path) => /\/directory\/(users|operations|self)/.test(path))).toBe(false);
 });
 
+test("v2 approval review valid beyond the browser timer limit stays open until its real expiry", async ({ page }) => {
+  // The mocked review expires in 2099; at this fixed time an unclamped timeout wraps to a negative delay.
+  await page.clock.setFixedTime(new Date("2026-10-01T00:00:00Z"));
+  await mockDirectory(page, { admin: true, operator: false });
+  const approvals = await mockApprovalWorkflow(page);
+  await openApproval(page);
+  await reviewApproval(page);
+  await page.getByRole("checkbox", { name: "最新の現在値・変更内容・DC を確認し、承認して実行します" }).check();
+  await page.getByRole("button", { name: "承認して AD に実行" }).click();
+  await expect(page.getByRole("region", { name: "選択した変更申請" })).toContainText("AD の成功応答を確認しました");
+  await expect(page.getByText("最新確認の期限が切れました", { exact: false })).toHaveCount(0);
+  expect(approvals.bodies.filter((item) => item.action === "approve")).toHaveLength(1);
+});
+
 for (const condition of ["stale", "tampered", "expired", "wrong-actor"] as const) {
   test(`v2 approval ${condition} fails closed and never silently rebases or replays`, async ({ page }) => {
     await mockDirectory(page, { operator: false });
