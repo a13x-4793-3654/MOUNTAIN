@@ -104,6 +104,8 @@ interface NavDef {
   to?: string;
   perm?: string; // この画面を表示するのに必要な画面アクセス権
   adminOnly?: boolean; // 管理者のみ表示
+  directoryAccess?: boolean;
+  activeOnly?: boolean;
 }
 
 const NAV: NavDef[] = [
@@ -122,6 +124,9 @@ const NAV: NavDef[] = [
   { key: "docgen", label: "作成履歴", icon: <DocumentBulletList20Regular />, to: "/doc-generated", perm: "screen.documents" },
   { key: "household", label: "家計簿", icon: <Notepad20Regular />, to: "/household", perm: "screen.household" },
   { key: "admin", label: "管理", icon: <Settings20Regular />, to: "/admin", adminOnly: true },
+  { key: "directory", label: "Active Directory", icon: <Person20Regular />, to: "/directory", directoryAccess: true },
+  { key: "directoryApprovals", label: "AD 変更申請・承認", icon: <ClipboardTaskListLtr20Regular />, to: "/directory/approvals", directoryAccess: true },
+  { key: "ownPassword", label: "自分の AD パスワード", icon: <Person20Regular />, to: "/account/password", activeOnly: true },
 ];
 
 export default function Layout({ children }: { children: ReactNode }) {
@@ -132,6 +137,8 @@ export default function Layout({ children }: { children: ReactNode }) {
 
   // 画面アクセス権のあるメニューだけを表示（管理者はすべて表示）
   const items = NAV.filter((n) => {
+    if (n.directoryAccess) return me?.status === 1 && (!!me.is_admin || (me.roles?.includes("directory_operator") ?? false));
+    if (n.activeOnly) return me?.status === 1;
     if (n.adminOnly) return !!me?.is_admin;
     if (!n.perm) return true;
     return can(n.perm);

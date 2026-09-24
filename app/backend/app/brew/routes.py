@@ -9,10 +9,8 @@ from uuid import UUID
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -20,6 +18,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from ..auth import _verify_token
 from ..config import settings
 from ..db import engine
+from ..request_safety import SensitiveInputRoute
 from .gateway import ProviderError
 from .schema import ensure_brew_schema
 from .security import COOKIE_NAME, COOKIE_PATH, SECURITY_HEADERS, configuration_errors
@@ -73,17 +72,8 @@ def require_approver(request: Request, service: BrewService = Depends(get_servic
     return {"oid": oid, "upn": upn[:320], "name": name[:256]}
 
 
-class BrewRoute(APIRoute):
-    def get_route_handler(self):
-        handler = super().get_route_handler()
-
-        async def handle(request):
-            try:
-                return await handler(request)
-            except RequestValidationError:
-                # FastAPI's default error echoes input; never reflect a submitted verification code.
-                raise HTTPException(422, "入力内容が正しくありません。内容を確認してください。") from None
-        return handle
+class BrewRoute(SensitiveInputRoute):
+    pass
 
 
 router = APIRouter(prefix="/api/brew", tags=["brew"], route_class=BrewRoute,

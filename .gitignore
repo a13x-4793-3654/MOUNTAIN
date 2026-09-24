@@ -23,6 +23,8 @@ services/*/agi-bin/alps_config.py
 *.pfx
 id_rsa*
 **/keys/
+app/directory-certs/*
+!app/directory-certs/.gitkeep
 
 # インフラ定義（社内ホスト名・内部 IP を含むため公開リポジトリには置かない）
 infra/
@@ -45,6 +47,13 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Windows directory connector
+services/directory-agent/**/bin/
+services/directory-agent/**/obj/
+services/directory-agent/**/TestResults/
+services/directory-agent/**/appsettings.Production.json
+services/directory-agent/**/appsettings.Local.json
 
 # =============================================================================
 # 実行時に生成されるもの

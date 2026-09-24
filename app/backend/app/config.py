@@ -1,3 +1,4 @@
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +18,7 @@ class Settings(BaseSettings):
     entra_tenant_id: str = ""
     # 受け入れるトークンの対象（API アプリの クライアントID）。トークンの aud を検証する。
     entra_api_client_id: str = ""
+    entra_api_client_secret: SecretStr = SecretStr("")
     # フロント(SPA)のクライアントID（ブラウザのMSALが使用）。
     entra_spa_client_id: str = ""
     # APIスコープ（未設定なら api://<entra_api_client_id>/access_as_user を使用）。
@@ -46,6 +48,18 @@ class Settings(BaseSettings):
     brew_freepbx_default_caller_id: str = "Brew"
     brew_freepbx_verify_tls: bool = True
     brew_tap_minutes: int = 10
+    # Authenticated AD administration uses a separate, mutually authenticated Windows service.
+    directory_admin_enabled: bool = False
+    directory_public_origin: str = ""
+    directory_agent_url: str = ""
+    directory_agent_ca_file: str = ""
+    directory_agent_client_cert_file: str = ""
+    directory_agent_client_key_file: str = ""
+    directory_agent_timeout_seconds: int = 60
+    directory_secret_key: str = ""
+    directory_approval_ttl_seconds: int = 86400
+    directory_review_ttl_seconds: int = 300
+    directory_password_reveal_ttl_seconds: int = 900
     # dev モードで操作者として扱う既定ユーザー（seedの管理者）。
     dev_user_id: str = "00000000-0000-0000-0000-000000000001"
 

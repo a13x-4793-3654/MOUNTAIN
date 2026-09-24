@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from uuid import UUID
@@ -10,6 +11,7 @@ from uuid import UUID
 import httpx
 
 from ..config import Settings
+from ..request_budget import BudgetExceeded, RequestBudget, ResponseTooLarge
 
 TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 PROFILE_FIELDS = ("id,displayName,givenName,surname,mail,otherMails,mobilePhone,"
@@ -24,49 +26,71 @@ class ProviderError(Exception):
 
 
 class Gateway:
-    def __init__(self, cfg: Settings):
+    def __init__(self, cfg: Settings, *, trust_env: bool = True):
         self.cfg = cfg
+        self._trust_env = trust_env
         self._token = ""
         self._token_until = 0.0
         self._lock = threading.Lock()
 
-    def _access_token(self) -> str:
-        with self._lock:
+    @contextmanager
+    def _token_lock(self, budget: RequestBudget | None):
+        acquired = self._lock.acquire(timeout=budget.remaining()) if budget else self._lock.acquire()
+        if not acquired:
+            raise BudgetExceeded()
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _access_token(self, *, budget: RequestBudget | None = None) -> str:
+        with self._token_lock(budget):
+            if budget:
+                budget.remaining()
             if self._token and time.monotonic() < self._token_until:
                 return self._token
             try:
-                with httpx.Client(timeout=TIMEOUT, verify=True, follow_redirects=False) as client:
-                    response = client.post(
-                        f"https://login.microsoftonline.com/{self.cfg.entra_tenant_id}/oauth2/v2.0/token",
-                        data={"client_id": self.cfg.brew_graph_client_id,
-                              "client_secret": self.cfg.brew_graph_client_secret,
-                              "scope": "https://graph.microsoft.com/.default",
-                              "grant_type": "client_credentials"},
-                    )
-                    response.raise_for_status()
-                    body = response.json()
+                url = f"https://login.microsoftonline.com/{self.cfg.entra_tenant_id}/oauth2/v2.0/token"
+                data = {"client_id": self.cfg.brew_graph_client_id,
+                        "client_secret": self.cfg.brew_graph_client_secret,
+                        "scope": "https://graph.microsoft.com/.default", "grant_type": "client_credentials"}
+                if budget:
+                    response = budget.request("POST", url, verify=True, trust_env=self._trust_env,
+                                              limit_seconds=15.0, data=data)
+                else:
+                    with httpx.Client(timeout=TIMEOUT, verify=True, follow_redirects=False,
+                                      trust_env=self._trust_env) as client:
+                        response = client.post(url, data=data)
+                response.raise_for_status()
+                body = response.json()
                 token = body["access_token"]
                 ttl = int(body.get("expires_in", 3600))
                 if not isinstance(token, str) or not token or ttl <= 0:
                     raise ValueError()
-            except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, ResponseTooLarge) as exc:
                 raise ProviderError("graph_token") from exc
             self._token, self._token_until = token, time.monotonic() + max(0, ttl - 60)
             return token
 
-    def _request(self, method: str, path: str, operation: str, *, missing=False, **kwargs):
-        token = self._access_token()
+    def _request(self, method: str, path: str, operation: str, *, missing=False,
+                 budget: RequestBudget | None = None, **kwargs):
+        token = self._access_token(budget=budget) if budget else self._access_token()
         try:
-            with httpx.Client(timeout=TIMEOUT, verify=True, follow_redirects=False) as client:
-                response = client.request(method, "https://graph.microsoft.com/v1.0/" + path,
-                                          headers={"Authorization": f"Bearer {token}"}, **kwargs)
-                if missing and response.status_code == 404:
-                    return None
-                response.raise_for_status()
-                if response.status_code in (202, 204):
-                    return {}
-                return response.json()
-        except (httpx.HTTPError, ValueError) as exc:
+            url = "https://graph.microsoft.com/v1.0/" + path
+            if budget:
+                response = budget.request(method, url, verify=True, trust_env=self._trust_env,
+                                          limit_seconds=15.0, headers={"Authorization": f"Bearer {token}"}, **kwargs)
+            else:
+                with httpx.Client(timeout=TIMEOUT, verify=True, follow_redirects=False,
+                                  trust_env=self._trust_env) as client:
+                    response = client.request(method, url, headers={"Authorization": f"Bearer {token}"}, **kwargs)
+            if missing and response.status_code == 404:
+                return None
+            response.raise_for_status()
+            if response.status_code in (202, 204):
+                return {}
+            return response.json()
+        except (httpx.HTTPError, ValueError, ResponseTooLarge) as exc:
             raise ProviderError(operation) from exc
 
     def profile(self, upn_or_id: str) -> dict | None:

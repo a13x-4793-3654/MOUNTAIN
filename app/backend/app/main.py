@@ -8,6 +8,9 @@ from .db import engine
 from .brew.routes import (
     router as brew_router, BrewSecurityMiddleware, brew_http_exception_handler, start_brew, stop_brew,
 )
+from .directory.routes import (
+    router as directory_router, DirectorySecurityMiddleware, start_directory, stop_directory,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from .routers import (
     auth,
@@ -39,8 +42,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(BrewSecurityMiddleware)
+app.add_middleware(DirectorySecurityMiddleware)
 app.add_exception_handler(StarletteHTTPException, brew_http_exception_handler)
 app.include_router(brew_router)
+app.include_router(directory_router)
 
 
 @app.get("/api/health")
@@ -169,6 +174,7 @@ async def _startup_provision_and_scheduler() -> None:
     except Exception as e:  # 念のための二重ガード（ここで落とさない）
         print(f"[bootstrap] startup hook 例外（継続）: {e}", flush=True)
 
+    app.state.directory_cleanup = await start_directory()
     # ② スケジューラ開始（DF専用のモックデータ自動初期化）。
     from .scheduler import start_scheduler
 
@@ -177,4 +183,5 @@ async def _startup_provision_and_scheduler() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown_brew() -> None:
+    await stop_directory(getattr(app.state, "directory_cleanup", None))
     await stop_brew(getattr(app.state, "brew_cleanup", None))
