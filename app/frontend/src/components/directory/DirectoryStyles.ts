@@ -20,11 +20,12 @@ export const useDirectoryStyles = makeStyles({
   subheading: { margin: 0, fontSize: "16px" },
   muted: { color: tokens.colorNeutralForeground2, lineHeight: "1.7", margin: 0 },
   identity: { display: "grid", gridTemplateColumns: "max-content minmax(0, 1fr)", gap: "6px 16px", margin: 0 },
-  value: { margin: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" },
+  value: { margin: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "240px", overflowY: "auto" },
   list: { listStyleType: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: "8px" },
   userButton: { width: "100%", justifyContent: "start", textAlign: "left", whiteSpace: "normal" },
   attribute: { borderTop: `1px solid ${tokens.colorNeutralStroke2}`, paddingTop: "12px" },
   scroll: { maxHeight: "460px", overflowY: "auto", minWidth: 0 },
-  dialog: { maxHeight: "85vh", overflowY: "auto" },
+  // Fluent's DialogBody caps its height and scrolls DialogContent; scrolling the surface hides the title.
+  dialog: { maxWidth: "min(96vw, 720px)" },
   fieldset: { border: 0, padding: 0, margin: 0, minWidth: 0 },
 });

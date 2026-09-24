@@ -954,11 +954,15 @@ async function assistedReset(page: Page) {
 interface ApprovalMockOptions {
   status?: ApprovalStatus; requestedBy?: string; reviewError?: number; stale?: boolean;
   tamperedPreview?: boolean; expiredReview?: boolean; abortApprove?: boolean; delayApprove?: boolean;
-  approveStatus?: ApprovalStatus; approveError?: number; reviewReadError?: number;
+  approveStatus?: ApprovalStatus; approveError?: number; reviewReadError?: number; longSd?: string;
 }
 const approvalReviewToken = (review: number) => `actor-bound-opaque-review-token-number-${review}`;
 async function mockApprovalWorkflow(page: Page, options: ApprovalMockOptions = {}) {
-  let record = { ...approval(), status: options.status ?? "pending", requested_by: options.requestedBy ?? actorId };
+  const sdChanges = options.longSd ? [{ name: "nTSecurityDescriptor", values: [options.longSd], security_descriptor_flags: 4 }] : undefined;
+  let record = { ...approval(historyId, sdChanges), status: options.status ?? "pending", requested_by: options.requestedBy ?? actorId };
+  const previewUser = user();
+  if (options.longSd) previewUser.attributes = previewUser.attributes.map((attribute) =>
+    attribute.name === "nTSecurityDescriptor" ? { ...attribute, values: [options.longSd!] } : attribute);
   const calls: string[] = [];
   const bodies: { action: string; body: { review_token?: string; confirmed?: boolean; reason?: string } }[] = [];
   let reviews = 0;
@@ -999,7 +1003,7 @@ async function mockApprovalWorkflow(page: Page, options: ApprovalMockOptions = {
       if (options.stale) record = { ...record, status: "stale", message: "対象属性の基準が変わりました。新しい申請が必要です。" };
       const review: ApprovalReview = {
         request: record,
-        preview: { user: { ...user(), domain_controller: secondaryDc, version: secondaryVersion },
+        preview: { user: { ...previewUser, domain_controller: secondaryDc, version: secondaryVersion },
           changes: options.tamperedPreview ? [{ name: "description", values: ["tampered"] }] : record.changes,
           baseline_hash: "a".repeat(64), requires_approval: true },
         can_approve: !options.stale, review_token: options.stale ? null : approvalReviewToken(reviews),
@@ -1320,6 +1324,21 @@ test("v2 approval review valid beyond the browser timer limit stays open until i
   await expect(page.getByRole("region", { name: "選択した変更申請" })).toContainText("AD の成功応答を確認しました");
   await expect(page.getByText("最新確認の期限が切れました", { exact: false })).toHaveCount(0);
   expect(approvals.bodies.filter((item) => item.action === "approve")).toHaveLength(1);
+});
+
+test("v2 approval review keeps its title and approve controls on screen for large security descriptors", async ({ page }) => {
+  // A real user descriptor is several kilobytes of Base64.
+  const large = Buffer.from(Array.from({ length: 4000 }, (_, index) => index % 251)).toString("base64");
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await mockDirectory(page, { admin: true, operator: false });
+  await mockApprovalWorkflow(page, { longSd: large });
+  await openApproval(page);
+  await reviewApproval(page);
+  const dialog = page.getByRole("dialog", { name: "最新情報の確認・承認して実行" });
+  await expect(dialog.getByRole("region", { name: "承認確認 nTSecurityDescriptor" })).toContainText(large.slice(0, 32));
+  await expect(dialog.getByText("最新情報の確認・承認して実行", { exact: true })).toBeInViewport();
+  await expect(dialog.getByRole("checkbox", { name: "最新の現在値・変更内容・DC を確認し、承認して実行します" })).toBeInViewport();
+  await expect(dialog.getByRole("button", { name: "承認して AD に実行" })).toBeInViewport();
 });
 
 for (const condition of ["stale", "tampered", "expired", "wrong-actor"] as const) {
