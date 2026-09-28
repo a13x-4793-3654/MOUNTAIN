@@ -257,8 +257,7 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
    Entra の表記と同じ文字種の書類を使うよう案内してください。
    従業員名（通称）と本名が異なる場合、拡張属性に本名を入れても照合には使われません。
    カスタム認証拡張も、既定の「名」「姓」の照合に追加して行うものです。
-   AD の `givenName`・`sn` を本名にして表示名に従業員名を残すか、その利用者を回復の対象から除外し、
-   B 経路で復旧します。
+   このような利用者は、アカウント回復の対象から除外し、下記の C 経路（または B 経路）で復旧します。
 3. **プロファイルの作成**：Entra 管理センターの「Entra ID」→「アカウントの回復」→「プロファイル」→「追加」で作成します。
    - 回復モード：**評価（Evaluation）**
    - 対象：少人数の検証用グループ。TAP とパスキーの対象にも含めます。緊急用アカウントと高権限の管理者は除外します。
@@ -276,6 +275,74 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
 [Face Check](https://learn.microsoft.com/entra/verified-id/using-facecheck)、
 [IDV パートナー](https://learn.microsoft.com/entra/verified-id/idv-partners)。
 
+**C 経路：本人確認用アカウントと Verified ID（従業員名が本名と異なる利用者）**
+
+業務アカウント（従業員名）とは別に、名・姓が本名の「本人確認用アカウント」を用意し、
+業務アカウントのカスタム セキュリティ属性で紐づけます。流れは次のとおりです。
+
+1. 利用者が `/brew` で業務アカウントの UPN と姓・名を入力します（B 経路と同じ照合）。
+2. 業務アカウントが `BREW_LINKED_GROUP_ID` の SG に所属し、属性に本人確認用アカウントが記録されていれば、
+   「本人確認用アカウントでサインイン」を表示します。紐づけ先は画面に表示しません。
+3. 利用者が本人確認用アカウントでサインインします（ポップアップ、毎回の資格情報入力）。
+   サーバーは、トークンが紐づけ先の本人のものか、サインインから 10 分以内か、
+   本人確認用アカウントが有効で `BREW_LINKED_IDENTITY_GROUP_ID` に所属し名・姓があるかを確認します。
+   取得したトークンは 1 回の要求だけに使い、ブラウザーのサインイン状態は残しません。
+4. Brew が Verified ID の提示要求（`BREW_VID_ACCEPTED_ISSUER` の `BREW_VID_CREDENTIAL_TYPE`、Face Check 付き）を作成し、
+   QR コードとスマートフォン用のリンクを表示します。1 申請あたり 3 回まで、1 回の QR は 5 分で失効します。
+5. Microsoft からの結果を `/api/brew/vid/callback` で受け取ります。
+   発行元・種類・失効状態・有効期限・Face Check のスコア（`BREW_VID_FACE_CHECK_THRESHOLD` 以上）と、
+   証明書の氏名が本人確認用アカウントの名・姓と一致することを確認します。
+   氏名は全角・半角、姓名の順序、空白の違いを吸収して照合します。
+6. 確認できたら、担当者の承認なしで**業務アカウント**の TAP を発行し、登録済みメールアドレスへ通知します。
+   発行の直前にも、紐づけと両アカウントの状態を確認し直します。承認画面の履歴には自動発行として表示します。
+
+本人確認用アカウントにサインインできない場合や、端末を替えて Verified ID がない場合は、
+先にそのアカウントを Entra のアカウント回復（A 経路の手順）で回復します。
+このとき AU10TIX の Verified ID が Authenticator に保存され、手順 4 で提示できます。
+業務アカウントに登録済みの連絡先があれば、B 経路も引き続き選べます。
+
+設定値（すべて有効な値のときだけ C 経路を表示します。誤りがあっても B 経路は動作し、起動ログに項目名を出します）：
+
+| 設定 | 内容 |
+|---|---|
+| `BREW_LINKED_ENABLED` | `True` で有効 |
+| `BREW_LINKED_GROUP_ID` | C 経路を使う業務アカウントの SG。業務アカウントは `BREW_IDENTITY_GROUP_ID` にも所属させる |
+| `BREW_LINKED_IDENTITY_GROUP_ID` | 本人確認用アカウントの SG。Brew の既存グループや MOUNTAIN のグループとは別にする |
+| `BREW_LINKED_ATTRIBUTE_SET` / `BREW_LINKED_ATTRIBUTE_NAME` | 業務アカウントのカスタム セキュリティ属性（既定 `BrewRecovery` / `LinkedIdentityObjectId`）。値は本人確認用アカウントの**オブジェクト ID** |
+| `BREW_VID_AUTHORITY` | 検証者として使う組織の Verified ID の DID（例：`did:web:...`） |
+| `BREW_VID_CALLBACK_URL` | 結果を受け取る外部 URL。パスは `/api/brew/vid/callback` 固定 |
+| `BREW_VID_CALLBACK_KEY` | 結果通知に付ける秘密の値（32～128 文字の URL-safe な乱数）。サーバーで生成し、表示・記録しない |
+| `BREW_VID_ACCEPTED_ISSUER` / `BREW_VID_CREDENTIAL_TYPE` | 既定は AU10TIX の `did:web:www.au10tix-vid.com` / `VerifiedIdentity` |
+| `BREW_VID_FACE_CHECK_THRESHOLD` | Face Check の一致度のしきい値（50～100、既定 70） |
+
+Entra とネットワークの準備：
+
+1. **SG**：業務アカウント用（例 `SG_BREW_LINKED`）と本人確認用アカウント用（例 `SG_BREW_IDENTITY_ACCOUNTS`）を作成します。
+   業務アカウント用の SG は、アカウント回復のプロファイルから除外します。
+2. **本人確認用アカウント**：名・姓を、使う身分証と同じ表記（漢字またはローマ字）の本名にします。
+   Entra ID P1 ライセンスを割り当て、作成後に一度サインインしておきます。
+   TAP とパスキーの対象、アカウント回復のプロファイルの対象、MOUNTAIN のアプリの割り当てに含めます。
+   表示名は照合に使わないため、本名以外にできます。
+3. **カスタム セキュリティ属性**：属性セット `BrewRecovery` に文字列の属性 `LinkedIdentityObjectId` を定義し、
+   業務アカウントに本人確認用アカウントのオブジェクト ID を設定します。
+   定義と割り当てには「属性の定義管理者」「属性の割り当て管理者」のロールが必要です（全体管理者にも既定では権限がありません）。
+   AD から同期しているアカウントにも Entra 側で設定できます。
+4. **アプリの権限**：`BREW_GRAPH_CLIENT_ID` のアプリに、Microsoft Graph の `CustomSecAttributeAssignment.Read.All` と、
+   Verifiable Credentials Service Request の `VerifiableCredential.Create.PresentRequest`（いずれもアプリケーション権限）を追加し、
+   管理者の同意を与えます。
+5. **Face Check**：Verified ID のオーソリティで Face Check アドオンを有効にします（A 経路と共通）。
+6. **受信口**：Microsoft が結果を送れるよう、アプリケーション プロキシで受信口だけを公開します。
+   - 受信口専用のホスト名（例 `brew-callback.<社内ドメイン>`）の A レコードを、コネクターが参照する DNS に追加します。
+   - リバースプロキシでは、そのホスト名で `POST /api/brew/vid/callback` だけを API へ転送し、それ以外は拒否します。
+   - アプリケーション プロキシの内部 URL は `https://<受信口のホスト名>/api/brew/vid/`、事前認証は**パススルー**にします。
+     Microsoft のサービスは Entra にサインインできないため、事前認証は使えません。代わりに `BREW_VID_CALLBACK_KEY` で認証します。
+   - `BREW_VID_CALLBACK_URL` には、公開した外部 URL に `callback` を付けた値を設定します。
+7. **条件付きアクセス**：本人確認用アカウントの SG に、MOUNTAIN のアプリへのサインイン時のパスキーと、
+   サインインの頻度「毎回」を要求します。
+
+費用は、Face Check が 1 回ごと、AU10TIX の本人確認が回復のたびにかかります。
+Verified ID の提示そのものが AU10TIX 側の課金対象になるかは、契約条件を確認してください。
+
 **今後の初回登録（未実装）**
 
 初回登録は、作成済み Entra アカウントに対する管理者発行の招待を入口にする計画です。
@@ -291,6 +358,7 @@ Entra のアカウント回復は、サインインしたことがあるアカ�
 MOUNTAIN から AU10TIX の本人確認を開始する方法・利用権・料金と、証明書の有効期限・失効・
 アカウントとの紐づけの仕様は、AU10TIX との直接契約の要否を含めて別途確認します。
 A 経路は上記の Entra のアカウント回復で提供し、MOUNTAIN からプロファイルや TAP を操作する機能はありません。
+C 経路は MOUNTAIN が Verified ID の検証者として提示を求めるだけで、AU10TIX の本人確認は開始しません。
 既存 B 経路の「電話 **または** メールの OTP → 人手承認 → TAP」と UPN メール除外は維持します。
 
 **電話の確認コード送信が 502 になる場合**

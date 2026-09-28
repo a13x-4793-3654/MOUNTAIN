@@ -10,6 +10,14 @@ export interface BrewContact {
   label: string;
 }
 
+export interface BrewLinked {
+  status: "available" | "presenting" | "retrieved" | "failed" | "expired" | "exhausted";
+  attempts_left: number;
+  qr_code?: string;
+  url?: string;
+  expires_at?: string;
+}
+
 export interface BrewSession {
   stage: BrewStage;
   request_id?: string;
@@ -21,6 +29,7 @@ export interface BrewSession {
   tap_expires_at?: string;
   reason?: string;
   notification_warning?: string;
+  linked?: BrewLinked;
 }
 
 export interface BrewApproval {
@@ -60,6 +69,7 @@ export async function brewRequest<T>(
   body?: unknown,
   signedIn = false,
   signal?: AbortSignal,
+  bearer?: string,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) {
@@ -74,6 +84,8 @@ export async function brewRequest<T>(
     }
     headers.Authorization = `Bearer ${token}`;
   }
+  // Route C sends a token obtained for this single request; it is never cached here.
+  if (bearer) headers.Authorization = "Bearer " + bearer;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });

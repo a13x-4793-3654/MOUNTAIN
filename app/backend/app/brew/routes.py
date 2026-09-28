@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import logging
 from contextlib import suppress
 from functools import lru_cache
@@ -8,7 +10,7 @@ from typing import Literal
 from uuid import UUID
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
@@ -22,10 +24,14 @@ from ..config import settings
 from ..db import engine
 from .gateway import ProviderError
 from .schema import ensure_brew_schema
-from .security import COOKIE_NAME, COOKIE_PATH, SECURITY_HEADERS, configuration_errors
+from .security import (
+    CALLBACK_PATH, COOKIE_NAME, COOKIE_PATH, SECURITY_HEADERS, configuration_errors, linked_configuration_errors,
+)
 from .service import BrewService, WORKFLOW_TTL
 
 logger = logging.getLogger("mountain.brew")
+# A presentation callback carries the credential claims, including its photo.
+CALLBACK_MAX_BYTES = 2_000_000
 
 
 def require_enabled() -> None:
@@ -62,7 +68,7 @@ def authenticated_brew_user(request: Request, missing_detail: str) -> dict:
     name = payload.get("name") or upn or oid
     if not isinstance(upn, str) or not isinstance(name, str):
         raise HTTPException(401, "ユーザーの認証情報が正しくありません。")
-    return {"oid": oid, "upn": upn[:320], "name": name[:256]}
+    return {"oid": oid, "upn": upn[:320], "name": name[:256], "iat": payload.get("iat")}
 
 
 def require_approver(request: Request, service: BrewService = Depends(get_service)) -> dict:
@@ -237,6 +243,49 @@ def decision(request_id: UUID, body: DecisionBody, actor: dict = Depends(require
     return service.decision(str(request_id), body.decision, body.reason, actor)
 
 
+@router.post("/linked")
+def linked(body: Body, request: Request, service: BrewService = Depends(get_service)):
+    # The bearer token belongs to the identity account; the cookie to the business account.
+    actor = authenticated_brew_user(request, "本人確認用アカウントでのサインインが必要です。")
+    return service.linked_sign_in(cookie(request), client_ip(request), actor)
+
+
+async def read_limited_json(request: Request, limit: int) -> dict:
+    declared = request.headers.get("content-length", "")
+    if declared and (not declared.isdigit() or int(declared) > limit):
+        raise HTTPException(413, "要求が大きすぎます。")
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(413, "要求が大きすぎます。")
+        chunks.append(chunk)
+    try:
+        value = json.loads(b"".join(chunks))
+    except ValueError:
+        raise HTTPException(400, "要求の形式が正しくありません。") from None
+    if not isinstance(value, dict):
+        raise HTTPException(400, "要求の形式が正しくありません。")
+    return value
+
+
+@router.post("/vid/callback", include_in_schema=False)
+async def presentation_callback(request: Request, background: BackgroundTasks,
+                                service: BrewService = Depends(get_service)):
+    # Server-to-server callback from Microsoft Entra Verified ID; no browser cookie or origin.
+    if not service.linked_available():
+        raise HTTPException(404, "Not Found")
+    key = request.headers.get("api-key", "")
+    if not hmac.compare_digest(key.encode(), settings.brew_vid_callback_key.encode()):
+        raise HTTPException(401, "認証に失敗しました。")
+    body = await read_limited_json(request, CALLBACK_MAX_BYTES)
+    workflow_id = await asyncio.to_thread(service.presentation_callback, body)
+    if workflow_id:
+        # Respond first; issuance is reserved already and is never retried after a lost result.
+        background.add_task(service.issue_linked, workflow_id)
+    return {"status": "accepted"}
+
+
 class BrewSecurityMiddleware:
     """Prefix-wide headers, same-origin writes and sanitized last-resort errors."""
     def __init__(self, app):
@@ -262,11 +311,13 @@ class BrewSecurityMiddleware:
             require_enabled()
             headers = dict(scope.get("headers", []))
             origin = headers.get(b"origin", b"").decode("latin-1")
+            # The Verified ID callback authenticates with its own key instead of browser checks.
+            callback = scope["method"] == "POST" and path == CALLBACK_PATH
             # Override the application's potentially permissive CORS configuration for reads,
             # too: SameSite cookies can accompany requests from another same-site subdomain.
-            if origin and origin != settings.brew_public_origin:
+            if origin and origin != settings.brew_public_origin and not callback:
                 raise HTTPException(403, "別のサイトから Brew の操作を行うことはできません。")
-            if scope["method"] not in {"GET", "HEAD", "OPTIONS"}:
+            if scope["method"] not in {"GET", "HEAD", "OPTIONS"} and not callback:
                 if (headers.get(b"x-brew-request") != b"1"
                         or origin != settings.brew_public_origin):
                     raise HTTPException(403, "正規の Brew 画面から操作してください。")
@@ -302,6 +353,9 @@ async def start_brew():
     if errors:
         logger.error("Brew is unavailable: invalid configuration fields=%s", ",".join(errors))
         return None
+    if settings.brew_linked_enabled and (linked_errors := linked_configuration_errors(settings)):
+        # Only route C stays off; the existing recovery routes keep running.
+        logger.error("Brew route C is unavailable: invalid configuration fields=%s", ",".join(linked_errors))
     # Schema errors are fatal when enabled: never serve a partially initialized recovery service.
     await asyncio.to_thread(ensure_brew_schema, engine)
     await asyncio.to_thread(get_service().sweep)

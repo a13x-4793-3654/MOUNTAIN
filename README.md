@@ -87,6 +87,8 @@ MOUNTAIN/
 - **RBAC** — ロール・権限・画面単位のアクセス制御
 - **Brew（パスワード再発行サポート）** — ログイン画面から `/brew` へ移動。
   登録済み連絡先の確認コードと承認を経て、一度だけ使える Entra TAP を発行します。
+  従業員名が本名と異なる利用者は、紐づけた本人確認用アカウントのサインインと
+  Verified ID（AU10TIX）・Face Check で確認し、承認なしで TAP を受け取れます（C 経路、既定は無効）。
   申請画面はログイン不要、承認画面 `/brew/approvals` は Brew 専用 Entra グループで制御し、
   どちらも MOUNTAIN の利用権限・ユーザー登録を必要としません。
   申請は PostgreSQL に保存し、Vodka／SharePoint には依存しません。

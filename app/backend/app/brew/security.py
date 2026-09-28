@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -80,6 +81,45 @@ def configuration_errors(cfg: Settings) -> list[str]:
         errors.append("BREW_FREEPBX_PREFIX")
     elif cfg.brew_freepbx_prefix and not cfg.brew_freepbx_prefix.isdigit():
         errors.append("BREW_FREEPBX_PREFIX")
+    return errors
+
+
+CALLBACK_PATH = COOKIE_PATH + "/vid/callback"
+
+
+def linked_configuration_errors(cfg: Settings) -> list[str]:
+    """Route C settings. Errors disable only route C, never the existing recovery routes."""
+    errors = []
+    groups = []
+    for field in ("brew_linked_group_id", "brew_linked_identity_group_id"):
+        try:
+            groups.append(str(UUID(getattr(cfg, field))).casefold())
+        except (ValueError, TypeError, AttributeError):
+            errors.append(field.upper())
+    existing = {value.casefold() for value in (cfg.brew_identity_group_id, cfg.brew_approver_group_id,
+                                               cfg.entra_group_users, cfg.entra_group_admins) if value}
+    if len(set(groups)) != len(groups) or existing.intersection(groups):
+        errors.append("BREW_LINKED_GROUP_ID and BREW_LINKED_IDENTITY_GROUP_ID must be separate groups")
+    for field in ("brew_linked_attribute_set", "brew_linked_attribute_name"):
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,31}", getattr(cfg, field) or ""):
+            errors.append(field.upper())
+    for field in ("brew_vid_authority", "brew_vid_accepted_issuer"):
+        if not re.fullmatch(r"did:(web|ion):[\x21-\x7e]{3,500}", getattr(cfg, field) or ""):
+            errors.append(field.upper())
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", cfg.brew_vid_credential_type or ""):
+        errors.append("BREW_VID_CREDENTIAL_TYPE")
+    try:
+        url = urlsplit(cfg.brew_vid_callback_url)
+        if (url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.path != CALLBACK_PATH or url.query or url.fragment):
+            errors.append("BREW_VID_CALLBACK_URL")
+        url.port
+    except ValueError:
+        errors.append("BREW_VID_CALLBACK_URL")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", cfg.brew_vid_callback_key or ""):
+        errors.append("BREW_VID_CALLBACK_KEY")
+    if not 50 <= cfg.brew_vid_face_check_threshold <= 100:
+        errors.append("BREW_VID_FACE_CHECK_THRESHOLD")
     return errors
 
 

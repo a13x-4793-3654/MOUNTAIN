@@ -47,6 +47,19 @@ class Settings(BaseSettings):
     brew_freepbx_prefix: str = ""
     brew_freepbx_default_caller_id: str = "Brew"
     brew_freepbx_verify_tls: bool = True
+    # Route C: a business account linked to a separate identity account whose names match
+    # the identity document. Off unless every setting below is valid.
+    brew_linked_enabled: bool = False
+    brew_linked_group_id: str = ""
+    brew_linked_identity_group_id: str = ""
+    brew_linked_attribute_set: str = "BrewRecovery"
+    brew_linked_attribute_name: str = "LinkedIdentityObjectId"
+    brew_vid_authority: str = ""
+    brew_vid_callback_url: str = ""
+    brew_vid_callback_key: str = ""
+    brew_vid_accepted_issuer: str = "did:web:www.au10tix-vid.com"
+    brew_vid_credential_type: str = "VerifiedIdentity"
+    brew_vid_face_check_threshold: int = 70
     brew_tap_minutes: int = 10
     # Enables monitor schema/admin status only; collection runs in a separate worker.
     emergency_monitor_enabled: bool = False

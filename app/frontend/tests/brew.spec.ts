@@ -323,3 +323,89 @@ for (const contact of contacts) {
     await expect(page.getByLabel("あなたの TAP")).toHaveCount(0);
   });
 }
+
+const linkedConfig = {
+  auth_enabled: true,
+  entra: {
+    tenant_id: "11111111-1111-1111-1111-111111111111",
+    client_id: "22222222-2222-2222-2222-222222222222",
+    api_scope: "api://33333333-3333-3333-3333-333333333333/access_as_user",
+  },
+  sip: { wss_url: "", realm: "", stun: "", prefixes: "" }, cti_provider: "simulator",
+  brew: { enrollment_enabled: false },
+};
+
+test("route C signs in the linked identity account once and issues a TAP after the Verified ID check", async ({ page }) => {
+  let session: BrewSession = { stage: "start" };
+  const calls: { path: string; headers: Record<string, string>; body: unknown }[] = [];
+  await page.route(apiUrl, async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    calls.push({ path, headers: request.headers(), body: request.method() === "POST" ? request.postDataJSON() : undefined });
+    if (path === "/api/config") return route.fulfill({ json: linkedConfig });
+    if (!path.startsWith("/api/brew/")) return route.fulfill({ status: 503, json: { detail: "MOUNTAIN unavailable" } });
+    if (path.endsWith("/start")) session = { stage: "contact", contacts, linked: { status: "available", attempts_left: 3 } };
+    if (path.endsWith("/linked")) session = {
+      stage: "contact", contacts, linked: {
+        status: "presenting", attempts_left: 2, expires_at: expires(),
+        qr_code: "data:image/png;base64,iVBORw0KGgo=", url: "openid-vc://?request_uri=https://verifiedid.example.test/r",
+      },
+    };
+    await route.fulfill({ json: session, headers: { "Cache-Control": "no-store" } });
+  });
+  await page.goto("/brew");
+  await page.getByLabel("ユーザー名（UPN）").fill("business@example.test");
+  await page.getByRole("textbox", { name: "姓", exact: true }).fill("山田");
+  await page.getByRole("button", { name: "登録済みの連絡先を確認" }).click();
+  await expect(page.getByRole("heading", { name: "本人確認用アカウントで確認" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "確認コードの送信先" })).toBeVisible();
+  expect(calls.every((call) => !call.headers.authorization)).toBeTruthy();
+  await page.evaluate(async () => {
+    const configPath = "/src/auth/runtimeConfig.ts";
+    const msalPath = "/src/auth/msal.ts";
+    await (await import(configPath)).loadRuntimeConfig();
+    const msal = await (await import(msalPath)).initMsal();
+    const record: { scopes?: string[]; prompt?: string; cleared: boolean } = { cleared: false };
+    (window as unknown as { brewLinked: typeof record }).brewLinked = record;
+    msal.loginPopup = async (request: { scopes: string[]; prompt?: string }) => {
+      record.scopes = request.scopes;
+      record.prompt = request.prompt;
+      return { accessToken: "identity-account-token", account: { homeAccountId: "identity" } };
+    };
+    msal.clearCache = async () => { record.cleared = true; };
+  });
+  await page.getByRole("button", { name: "本人確認用アカウントでサインイン", exact: true }).click();
+  await expect(page.getByRole("img", { name: "Verified ID を提示するための QR コード" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "このスマートフォンの Authenticator で開く" }))
+    .toHaveAttribute("href", /^openid-vc:\/\//);
+  const linked = calls.filter((call) => call.path === "/api/brew/linked");
+  expect(linked).toHaveLength(1);
+  expect(linked[0].headers.authorization).toBe("Bearer identity-account-token");
+  expect(linked[0].headers["x-brew-request"]).toBe("1");
+  expect(await page.evaluate(() => (window as unknown as { brewLinked: unknown }).brewLinked)).toEqual({
+    scopes: [linkedConfig.entra.api_scope], prompt: "login", cleared: true,
+  });
+  expect(await page.evaluate(() => JSON.stringify({ local: localStorage, session: sessionStorage })))
+    .not.toContain("identity-account-token");
+  session = { stage: "approved", request_id: "request-123", tap: "Linked-TAP-123", tap_expires_at: expires() };
+  await expect(page.getByLabel("あなたの TAP")).toHaveValue("Linked-TAP-123", { timeout: 10000 });
+  expect(calls.filter((call) => call.path === "/api/brew/linked")).toHaveLength(1);
+});
+
+test("route C shows retries and exhaustion, and hides route B without registered contacts", async ({ page }) => {
+  const api = await mockBrew(page, {
+    stage: "contact", contacts, reason: "Verified ID の確認に失敗しました。", linked: { status: "failed", attempts_left: 1 },
+  });
+  await page.goto("/brew");
+  await expect(page.getByRole("button", { name: "もう一度サインインして確認", exact: true })).toBeVisible();
+  await expect(page.getByText("残りの確認回数：1 回", { exact: true })).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Verified ID の確認に失敗しました。");
+  api.set({ stage: "contact", contacts: [], linked: { status: "exhausted", attempts_left: 0 } });
+  await page.reload();
+  await expect(page.getByText("確認回数の上限に達しました", { exact: false }))
+    .toContainText("IT 管理者に連絡してください。");
+  await expect(page.getByRole("button", { name: "本人確認用アカウントでサインイン", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "もう一度サインインして確認", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "確認コードの送信先" })).toHaveCount(0);
+  expect(api.calls.some((call) => call.path === "/api/brew/linked")).toBeFalsy();
+});

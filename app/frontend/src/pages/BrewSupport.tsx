@@ -5,8 +5,10 @@ import {
 } from "@fluentui/react-components";
 import BrewShell from "../components/BrewShell";
 import {
-  BrewSession, brewDate, brewErrorMessage, brewRequest, brewStageLabels,
+  BrewLinked, BrewSession, brewDate, brewErrorMessage, brewRequest, brewStageLabels,
 } from "../api/brew";
+import { loadRuntimeConfig } from "../auth/runtimeConfig";
+import { initMsal } from "../auth/msal";
 
 const useStyles = makeStyles({
   title: { fontSize: "28px", lineHeight: "1.4", margin: "8px 0 12px" },
@@ -28,6 +30,7 @@ const useStyles = makeStyles({
   sub: { color: tokens.colorNeutralForeground2, lineHeight: "1.8", margin: 0 },
   heading: { margin: 0, fontSize: "20px", lineHeight: "1.5" },
   code: { fontSize: "24px", fontFamily: "monospace", letterSpacing: "2px", width: "100%" },
+  qr: { width: "220px", height: "220px", alignSelf: "flex-start" },
   meta: { fontSize: "12px", overflowWrap: "anywhere", color: tokens.colorNeutralForeground2 },
 });
 
@@ -63,7 +66,9 @@ export default function BrewSupport() {
         if (controller.signal.aborted) return;
         setSession(state);
         setError("");
-        if (state.stage === "pending" || state.stage === "issuing") {
+        if (linkedActive(state.linked)) {
+          timer = setTimeout(() => void poll(), 3000);
+        } else if (state.stage === "pending" || state.stage === "issuing") {
           timer = setTimeout(() => void poll(), 10000);
         }
       } catch (e) {
@@ -79,14 +84,23 @@ export default function BrewSupport() {
     return () => clearInterval(timer);
   }, []);
 
-  const update = async (path: string, body: unknown) => {
+  // Prepare sign-in in advance so the popup opens directly from the click (popup blockers).
+  const linkedStartable = !!session?.linked && ["available", "failed", "expired"].includes(session.linked.status);
+  useEffect(() => {
+    if (!linkedStartable) return;
+    void loadRuntimeConfig()
+      .then((config) => (config.auth_enabled ? initMsal() : undefined))
+      .catch(() => undefined);
+  }, [linkedStartable]);
+
+  const update = async (path: string, body: unknown, bearer?: string) => {
     if (acting.current) return;
     acting.current = true;
     setBusy(true);
     setError("");
     setCopied(false);
     try {
-      const next = await brewRequest<BrewSession>(path, body);
+      const next = await brewRequest<BrewSession>(path, body, false, undefined, bearer);
       if (!mounted.current) return;
       setSession(next);
       setCode("");
@@ -96,7 +110,7 @@ export default function BrewSupport() {
         setSurname("");
         setGivenName("");
       }
-      if (next.stage === "pending" || next.stage === "issuing") setRefresh((v) => v + 1);
+      if (next.stage === "pending" || next.stage === "issuing" || linkedActive(next.linked)) setRefresh((v) => v + 1);
     } catch (e) {
       if (!mounted.current) return;
       const message = brewErrorMessage(e);
@@ -124,6 +138,30 @@ export default function BrewSupport() {
       return;
     }
     void update("/start", { upn: upn.trim(), given_name: givenName.trim(), surname: surname.trim() });
+  };
+
+  // Route C: a fresh sign-in by the linked identity account, used for this one request only.
+  const linkedSignIn = async () => {
+    if (acting.current) return;
+    setError("");
+    let token = "";
+    try {
+      const config = await loadRuntimeConfig();
+      if (!config.auth_enabled || !config.entra.api_scope) throw new Error("sign-in unavailable");
+      const msal = await initMsal();
+      const result = await msal.loginPopup({ scopes: [config.entra.api_scope], prompt: "login" });
+      token = result.accessToken;
+      // Do not leave the identity account signed in to MOUNTAIN in this browser.
+      await msal.clearCache({ account: result.account }).catch(() => undefined);
+    } catch {
+      token = "";
+    }
+    if (!mounted.current) return;
+    if (!token) {
+      setError("本人確認用アカウントでサインインできませんでした。もう一度お試しください。");
+      return;
+    }
+    await update("/linked", {}, token);
   };
   const stage = session?.stage;
   const step = stage === "start" ? 0 : stage === "contact" ? 1 : stage === "verify" ? 2 : 3;
@@ -157,8 +195,8 @@ export default function BrewSupport() {
     <BrewShell>
       <h1 className={s.title}>パスワード再発行サポート</h1>
       <p className={s.lead}>
-        サインインできないときに、本人確認と担当者の承認を経て、
-        一度だけ使える一時アクセスパス（TAP）を発行します。
+        サインインできないときに、本人確認を経て、一度だけ使える一時アクセスパス（TAP）を発行します。
+        本人確認は、登録済みの連絡先と担当者の承認、または紐づく本人確認用アカウントと Verified ID で行います。
         通常のパスワードを直接変更する機能ではありません。
       </p>
       <ol className={s.steps} aria-label="復旧の手順">
@@ -208,7 +246,11 @@ export default function BrewSupport() {
             <Button appearance="primary" type="submit" disabled={busy}>登録済みの連絡先を確認</Button>
           </form>
         )}
-        {session && stage === "contact" && (
+        {session && (stage === "contact" || stage === "verify") && session.linked && (
+          <LinkedVerification linked={session.linked} busy={busy} now={now}
+            hasContacts={!!session.contacts?.length} onSignIn={() => void linkedSignIn()} />
+        )}
+        {session && stage === "contact" && (!session.linked || !!session.contacts?.length) && (
           <form className={s.form} onSubmit={(e) => { e.preventDefault(); void update("/send-code", { contact_id: selected }); }}>
             <h2 className={s.heading}>確認コードの送信先</h2>
             <p className={s.sub}>
@@ -316,5 +358,70 @@ export default function BrewSupport() {
         )}
       </section>
     </BrewShell>
+  );
+}
+
+function linkedActive(linked?: BrewLinked): boolean {
+  return linked?.status === "presenting" || linked?.status === "retrieved";
+}
+
+function LinkedVerification({ linked, busy, now, hasContacts, onSignIn }: {
+  linked: BrewLinked; busy: boolean; now: number; hasContacts: boolean; onSignIn: () => void;
+}) {
+  const s = useStyles();
+  const qr = linked.qr_code?.startsWith("data:image/png;base64,") ? linked.qr_code : undefined;
+  const deepLink = linked.url?.startsWith("openid-vc://") ? linked.url : undefined;
+  const qrExpired = !!linked.expires_at && now >= Date.parse(linked.expires_at);
+  const canStart = ["available", "failed", "expired"].includes(linked.status) && linked.attempts_left > 0;
+  return (
+    <section className={s.form} aria-labelledby="brew-linked-heading">
+      <h2 id="brew-linked-heading" className={s.heading}>本人確認用アカウントで確認</h2>
+      <p className={s.sub}>
+        このアカウントに紐づく本人確認用アカウントでサインインし、Microsoft Authenticator の
+        Verified ID（AU10TIX）と Face Check で本人確認します。確認できると、担当者の承認を待たずに TAP を発行します。
+      </p>
+      {canStart && (
+        <>
+          <p className={s.sub}>
+            本人確認用アカウントにサインインできない場合は、先に Microsoft のサインイン画面で
+            「その他のサインイン方法」から「アカウントを回復する」を選び、そのアカウントを回復してください。
+          </p>
+          {linked.status === "expired" && (
+            <MessageBar intent="warning"><MessageBarBody>
+              QR コードの有効期限が切れました。もう一度サインインしてください。
+            </MessageBarBody></MessageBar>
+          )}
+          <Button appearance="primary" disabled={busy} onClick={onSignIn}>
+            {linked.status === "available" ? "本人確認用アカウントでサインイン" : "もう一度サインインして確認"}
+          </Button>
+          {linked.status !== "available" && <p className={s.sub}>残りの確認回数：{linked.attempts_left} 回</p>}
+        </>
+      )}
+      {linkedActive(linked) && (linked.status === "retrieved" ? (
+        <Spinner label="Authenticator で確認しています…" />
+      ) : qr ? (
+        <>
+          <p className={s.sub}>
+            スマートフォンの Microsoft Authenticator で QR コードを読み取り、
+            AU10TIX の Verified ID を提示して Face Check を行ってください。
+          </p>
+          <img className={s.qr} src={qr} alt="Verified ID を提示するための QR コード" />
+          {deepLink && <a href={deepLink}>このスマートフォンの Authenticator で開く</a>}
+          <p className={s.sub}>QR コードの有効期限：{brewDate(linked.expires_at)}</p>
+          {qrExpired && <p className={s.sub}>有効期限を過ぎました。状態を更新しています…</p>}
+        </>
+      ) : (
+        <Spinner label="Verified ID の確認を準備しています…" />
+      ))}
+      {linked.status === "exhausted" && (
+        <MessageBar intent="warning"><MessageBarBody>
+          この申請では、本人確認用アカウントでの確認回数の上限に達しました。
+          {hasContacts ? "登録済みの連絡先による確認をご利用ください。" : "IT 管理者に連絡してください。"}
+        </MessageBarBody></MessageBar>
+      )}
+      {hasContacts && (
+        <p className={s.sub}>または、登録済みの連絡先に確認コードを送信し、担当者の承認を受けて TAP を受け取ることもできます。</p>
+      )}
+    </section>
   );
 }

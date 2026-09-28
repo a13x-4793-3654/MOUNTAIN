@@ -4,6 +4,7 @@ import hmac
 import logging
 import re
 import secrets
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from sqlalchemy import and_, case, delete, insert, or_, select, update
 
 from .gateway import Gateway, ProviderError
 from .schema import advisory_lock, audit, rates, workflows
-from .security import Secrets, normalize_upn, session_hash
+from .security import Secrets, linked_configuration_errors, normalize_upn, session_hash
 
 logger = logging.getLogger("mountain.brew")
 OTP_TTL = timedelta(minutes=10)
@@ -22,9 +23,21 @@ ISSUING_TIMEOUT = timedelta(minutes=2)
 RESEND_INTERVAL = timedelta(seconds=60)
 MAX_SENDS = 3
 MAX_ATTEMPTS = 5
+# Route C: identity-account sign-in, then one Verified ID presentation with Face Check.
+LINKED_TTL = timedelta(minutes=15)
+LINKED_SIGN_IN_MAX_AGE = timedelta(minutes=10)
+PRESENTATION_TTL = timedelta(minutes=5)
+MAX_PRESENTATIONS = 3
+LINKED_ACTIVE = {"presenting", "retrieved"}
+LINKED_LABEL = "本人確認用アカウント（Verified ID・Face Check）"
+LINKED_APPROVER = "自動発行（本人確認用アカウント）"
+LINKED_REASON = "本人確認用アカウントのサインインと Verified ID・Face Check による本人確認"
+LINKED_MISMATCH = "本人確認用アカウントを確認できません。このアカウントに紐づく本人確認用アカウントでサインインしてください。"
+LINKED_REJECTED = ("Verified ID の確認に失敗しました。本人確認用アカウントの本人の AU10TIX の Verified ID で、"
+                   "もう一度お試しください。")
 # Durable one-hour windows, starting with the first attempt; not process-local.
-IP_LIMITS = {"start": 20, "send": 10, "verify": 30, "reset": 30}
-ACCOUNT_LIMITS = {"start": 5, "send": 5, "verify": 10}
+IP_LIMITS = {"start": 20, "send": 10, "verify": 30, "reset": 30, "linked": 10}
+ACCOUNT_LIMITS = {"start": 5, "send": 5, "verify": 10, "linked": 5}
 MISMATCH = "入力された情報を確認できないか、このアカウントでは復旧を利用できません。"
 UNCERTAIN_MESSAGE = "TAP の発行結果を確認できません。再申請せず、管理窓口へお問い合わせください。"
 ACTIVE_STAGES = {"contact", "verify", "pending", "issuing", "approved"}
@@ -50,6 +63,28 @@ def row_dict(row) -> dict:
 def registered_name(value) -> str:
     # AD accounts may hold a space for an unused name part; Entra then returns null.
     return value.strip() if isinstance(value, str) else ""
+
+
+def compact_name(value) -> str:
+    return "".join(unicodedata.normalize("NFKC", value if isinstance(value, str) else "").split()).casefold()
+
+
+def identity_names_match(given_name, surname, claims: dict) -> bool:
+    """Compare the identity account's names with the credential, tolerating order and width."""
+    given, family = compact_name(given_name), compact_name(surname)
+    if not given or not family:
+        return False
+    first, last = compact_name(claims.get("firstName")), compact_name(claims.get("lastName"))
+    if (given, family) in {(first, last), (last, first)}:
+        return True
+    words = set()
+    for value in (claims.get("firstName"), claims.get("lastName")):
+        if isinstance(value, str):
+            words.update(unicodedata.normalize("NFKC", value).casefold().split())
+    if given in words and family in words:
+        return True
+    combined = {value for value in (compact_name(claims.get("fullName")), first + last, last + first) if value}
+    return family + given in combined or given + family in combined
 
 
 def exclude_upn_email(contacts: list[dict], upn: str) -> list[dict]:
@@ -139,11 +174,16 @@ class BrewService:
         if expired:
             was_expired = row["stage"] == "expired"
             self._change(cn, row, stage="expired", profile_enc=None, tap_enc=None,
-                         otp_hash=None, otp_expires_at=None, contact_id=None)
+                         otp_hash=None, otp_expires_at=None, contact_id=None,
+                         presentation_state=None, presentation_enc=None)
             if not was_expired:
                 self._audit(cn, row, "expired")
         elif row["otp_expires_at"] and row["otp_expires_at"] <= now:
             self._change(cn, row, otp_hash=None)
+        if (row["stage"] in {"contact", "verify"} and row["linked_status"] in LINKED_ACTIVE
+                and row["presentation_expires_at"] and aware(row["presentation_expires_at"]) <= now):
+            self._change(cn, row, linked_status="expired", presentation_state=None, presentation_enc=None)
+            self._audit(cn, row, "presentation_expired")
         if row["active_account_key"] and (
             (row["guard_until"] and row["guard_until"] <= now)
             or (row["stage"] not in ACTIVE_STAGES and not row["guard_until"])
@@ -161,6 +201,7 @@ class BrewService:
                 and_(workflows.c.stage == "issuing", workflows.c.issuing_at <= now - ISSUING_TIMEOUT),
                 and_(workflows.c.active_account_key.is_not(None), workflows.c.guard_until <= now),
                 and_(workflows.c.otp_hash.is_not(None), workflows.c.otp_expires_at <= now),
+                and_(workflows.c.linked_status.in_(LINKED_ACTIVE), workflows.c.presentation_expires_at <= now),
             )).limit(500).with_for_update(skip_locked=True)).mappings().all()
             for found in candidates:
                 self._expire(cn, row_dict(found), now)
@@ -233,6 +274,8 @@ class BrewService:
                 result["contact_label"] = selected["label"]
             if row["otp_expires_at"]:
                 result["otp_expires_at"] = row["otp_expires_at"]
+            if row["linked_status"]:
+                result["linked"] = self._linked_public(row)
         if row["verified_at"]:
             result["request_id"] = row["id"]
             if row["stage"] == "approved" and row["tap_enc"]:
@@ -249,6 +292,34 @@ class BrewService:
     def session(self, token: str | None) -> dict:
         with self.engine.begin() as cn:
             return self._public(self._load(cn, token))
+
+    def _linked_public(self, row: dict) -> dict:
+        attempts = row["presentation_attempts"] or 0
+        status = row["linked_status"]
+        if status in {"available", "failed", "expired"} and attempts >= MAX_PRESENTATIONS:
+            status = "exhausted"
+        result = {"status": status, "attempts_left": max(0, MAX_PRESENTATIONS - attempts)}
+        if status in LINKED_ACTIVE and row["presentation_enc"]:
+            presentation = self.secrets.decrypt(row["presentation_enc"])
+            result.update({key: presentation[key] for key in ("url", "qr_code") if presentation.get(key)})
+            result["expires_at"] = row["presentation_expires_at"]
+        return result
+
+    def linked_available(self) -> bool:
+        return self.cfg.brew_linked_enabled and not linked_configuration_errors(self.cfg)
+
+    def _linked_target(self, oid: str) -> str | None:
+        """Identity account for a business account in the linked group; None keeps route B only."""
+        if not self.linked_available():
+            return None
+        try:
+            if not self.gateway.member(oid, self.cfg.brew_linked_group_id):
+                return None
+            target = self.gateway.linked_identity(oid)
+        except ProviderError as exc:
+            logger.warning("Brew linked identity unavailable operation=%s", exc.operation)
+            return None
+        return target if target and target.casefold() != oid.casefold() else None
 
     def start(self, token: str | None, ip: str, upn: str, given_name: str, surname: str) -> tuple[dict, str]:
         upn = normalize_upn(upn)
@@ -271,20 +342,24 @@ class BrewService:
         except ProviderError as exc:
             logger.warning("Brew identity lookup failed operation=%s", exc.operation)
             raise HTTPException(503, "現在、本人確認を利用できません。時間を置いて再度お試しください。") from None
+        linked_identity = self._linked_target(profile["id"])
         contacts = registered_contacts(profile, bool(self.cfg.brew_freepbx_api_url))
-        if not contacts:
+        if not contacts and not linked_identity:
             raise HTTPException(400, MISMATCH)
         now = utcnow()
         profile["contacts"] = contacts
         # Retain only the explicitly selected registry fields, not arbitrary Graph metadata.
         stored = {key: profile.get(key) for key in ("id", "userPrincipalName", "displayName", "contacts")}
+        if linked_identity:
+            stored["linked_identity"] = linked_identity
         new_token = secrets.token_urlsafe(32)
         target_key = self.secrets.digest("target", profile["id"].casefold())
         row = dict(id=str(uuid4()), account_key=account_key, active_account_key=account_key,
                    active_target_key=target_key,
                    session_hash=session_hash(new_token), stage="contact", created_at=now,
                    expires_at=now + VERIFICATION_TTL, profile_enc=self.secrets.encrypt(stored),
-                   otp_attempts=0, send_count=0)
+                   otp_attempts=0, send_count=0, presentation_attempts=0,
+                   linked_status="available" if linked_identity else None)
         with self.engine.begin() as cn:
             advisory_lock(cn, "brew.account." + account_key)
             advisory_lock(cn, "brew.target." + target_key)
@@ -370,15 +445,19 @@ class BrewService:
         try:
             if not emails:
                 raise ProviderError("no_registered_email")
-            body = ("Brew のアカウント復旧申請を受け付けました。現在、承認待ちです。" if event == "pending" else
-                    "Brew のアカウント復旧申請が承認されました。本人確認を行った元のブラウザー画面に戻り、"
-                    "一時アクセスパス（TAP）を確認してください。")
+            body = {
+                "pending": "Brew のアカウント復旧申請を受け付けました。現在、承認待ちです。",
+                "linked_issued": ("Brew のアカウント復旧で、本人確認用アカウントと Verified ID による本人確認が完了し、"
+                                  "一時アクセスパス（TAP）を発行しました。本人確認を行った元のブラウザー画面で TAP を確認してください。"),
+            }.get(event, "Brew のアカウント復旧申請が承認されました。本人確認を行った元のブラウザー画面に戻り、"
+                         "一時アクセスパス（TAP）を確認してください。")
             self.gateway.mail(emails, "Brew アカウント復旧の申請状況",
                               body + "\nこの申請に心当たりがない場合は、管理窓口へお問い合わせください。")
             self._audit(cn, row, event + "_notification_sent")
         except ProviderError as exc:
-            warning = ("承認待ちになったことを登録メールアドレスへ通知できませんでした。" if event == "pending" else
-                       "承認されたことを登録メールアドレスへ通知できませんでした。")
+            warning = {"pending": "承認待ちになったことを登録メールアドレスへ通知できませんでした。",
+                       "linked_issued": "TAP を発行したことを登録メールアドレスへ通知できませんでした。"}.get(
+                event, "承認されたことを登録メールアドレスへ通知できませんでした。")
             logger.warning("Brew notification failed workflow=%s event=%s operation=%s",
                            row["id"], event, exc.operation)
             self._audit(cn, row, event + "_notification_failed")
@@ -432,7 +511,8 @@ class BrewService:
                 self._change(cn, row, session_hash=None)
                 if row["stage"] in {"contact", "verify"}:
                     self._change(cn, row, stage="expired", active_account_key=None, active_target_key=None,
-                                 profile_enc=None, otp_hash=None, otp_expires_at=None, contact_id=None)
+                                 profile_enc=None, otp_hash=None, otp_expires_at=None, contact_id=None,
+                                 presentation_state=None, presentation_enc=None)
                 self._audit(cn, row, "session_reset")
         return {"stage": "start"}
 
@@ -501,16 +581,21 @@ class BrewService:
                 self._audit(cn, row, "approval_reserved", actor)
         if error:
             raise error
+        return self._issue_reserved(request_id, profile, actor, row["expires_at"], reason)
+
+    def _issue_reserved(self, request_id: str, profile: dict, actor: dict, expires_at: datetime,
+                        reason: str | None, still_eligible=None, notify_event: str = "issued") -> dict:
         # The reservation MUST commit before the Graph POST. A crash or lost response is never retried.
         external_started = False
         try:
             current = self.gateway.profile(profile["id"])
             if (not current or current.get("accountEnabled") is not True
                     or normalize_upn(current.get("userPrincipalName", "")) != normalize_upn(profile["userPrincipalName"])
-                    or not self.gateway.member(profile["id"], self.cfg.brew_identity_group_id)):
+                    or not self.gateway.member(profile["id"], self.cfg.brew_identity_group_id)
+                    or (still_eligible is not None and not still_eligible())):
                 raise ProviderError("target_no_longer_eligible")
             # Do not issue when revalidation itself used up the remaining session lifetime.
-            if row["expires_at"] <= utcnow():
+            if expires_at <= utcnow():
                 raise ProviderError("session_expired_before_issuance")
             external_started = True
             tap, expiry = self.gateway.create_tap(profile["id"])
@@ -543,5 +628,206 @@ class BrewService:
                              tap_expires_at=expiry, guard_until=expiry, reason=reason or None,
                              decision_outcome="approved")
                 self._audit(cn, latest, "approved", actor)
-                self._notify(cn, latest, "issued", profile)
+                self._notify(cn, latest, notify_event, profile)
             return self._approval(latest)
+
+    def _locked_row(self, cn, workflow_id: str) -> dict:
+        row = row_dict(cn.execute(select(workflows).where(workflows.c.id == workflow_id)
+                                  .with_for_update()).mappings().one())
+        self._expire(cn, row, utcnow())
+        return row
+
+    def linked_sign_in(self, token: str | None, ip: str, actor: dict) -> dict:
+        """Start one Verified ID presentation after a fresh sign-in by the linked identity account."""
+        account = self._account_for_token(token)
+        self.charge("linked", ip, account)
+        if not self.linked_available():
+            raise HTTPException(503, "本人確認用アカウントでの確認は現在利用できません。")
+        now = utcnow()
+        try:
+            signed_in = datetime.fromtimestamp(float(actor.get("iat")), timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
+            signed_in = None
+        if not signed_in or not now - LINKED_SIGN_IN_MAX_AGE <= signed_in <= now + timedelta(minutes=5):
+            raise HTTPException(401, "本人確認用アカウントで、もう一度サインインしてください。")
+        with self.engine.begin() as cn:
+            row = self._load(cn, token)
+            if row is None:
+                raise HTTPException(401, "復旧セッションが必要です。最初から手続きを開始してください。")
+            if row["stage"] not in {"contact", "verify"} or not row["linked_status"]:
+                raise HTTPException(409, "この申請では本人確認用アカウントでの確認を利用できません。")
+            if row["linked_status"] in LINKED_ACTIVE:
+                return self._public(row)
+            profile = self._profile(row)
+            expected = profile.get("linked_identity") or ""
+            error = None
+            if not hmac.compare_digest(actor["oid"].casefold().encode(), expected.casefold().encode()):
+                self._audit(cn, row, "linked_identity_mismatch", actor)
+                error = HTTPException(403, LINKED_MISMATCH)
+        if error:
+            raise error
+        # Revalidate both accounts before starting a chargeable Face Check.
+        try:
+            identity = self.gateway.profile(expected)
+            valid = bool(identity and identity["id"].casefold() == expected.casefold()
+                         and identity.get("accountEnabled") is True
+                         and registered_name(identity.get("givenName")) and registered_name(identity.get("surname"))
+                         and self.gateway.member(identity["id"], self.cfg.brew_linked_identity_group_id))
+        except ProviderError as exc:
+            logger.warning("Brew identity account lookup failed operation=%s", exc.operation)
+            raise HTTPException(503, "現在、本人確認用アカウントを確認できません。時間を置いて再度お試しください。") from None
+        target = self._linked_target(profile["id"]) if valid else None
+        if not target or target.casefold() != expected.casefold():
+            with self.engine.begin() as cn:
+                row = self._load(cn, token)
+                if row:
+                    self._audit(cn, row, "linked_identity_ineligible", actor)
+            raise HTTPException(403, LINKED_MISMATCH)
+        state = secrets.token_urlsafe(32)
+        state_key = self.secrets.digest("vid-state", state)
+        with self.engine.begin() as cn:
+            row = self._load(cn, token)
+            if row is None:
+                raise HTTPException(401, "復旧セッションが必要です。最初から手続きを開始してください。")
+            if row["stage"] not in {"contact", "verify"} or row["linked_status"] in LINKED_ACTIVE:
+                return self._public(row)
+            attempts = row["presentation_attempts"] or 0
+            if attempts >= MAX_PRESENTATIONS:
+                raise HTTPException(429, "この申請では、本人確認用アカウントでの確認回数の上限に達しました。")
+            profile = self._profile(row)
+            profile["linked_names"] = {"givenName": registered_name(identity.get("givenName")),
+                                       "surname": registered_name(identity.get("surname")),
+                                       "userPrincipalName": identity["userPrincipalName"]}
+            now = utcnow()
+            # Commit the attempt before contacting Verified ID, so retries stay bounded.
+            self._change(cn, row, linked_status="presenting", presentation_attempts=attempts + 1,
+                         presentation_state=state_key, presentation_request_id=None, presentation_enc=None,
+                         presentation_expires_at=now + PRESENTATION_TTL, reason=None,
+                         profile_enc=self.secrets.encrypt(profile),
+                         expires_at=min(max(row["expires_at"], now + LINKED_TTL), row["created_at"] + WORKFLOW_TTL))
+            self._audit(cn, row, "linked_signed_in", actor)
+            workflow_id = row["id"]
+        try:
+            presentation = self.gateway.create_presentation(state)
+        except ProviderError as exc:
+            logger.warning("Brew presentation request failed workflow=%s operation=%s", workflow_id, exc.operation)
+            message = "Verified ID の確認を開始できませんでした。時間を置いて、もう一度お試しください。"
+            with self.engine.begin() as cn:
+                latest = self._locked_row(cn, workflow_id)
+                if latest["presentation_state"] == state_key:
+                    self._change(cn, latest, linked_status="failed", presentation_state=None,
+                                 presentation_enc=None, reason=message)
+                    self._audit(cn, latest, "presentation_request_failed")
+            raise HTTPException(502, message) from None
+        with self.engine.begin() as cn:
+            latest = self._locked_row(cn, workflow_id)
+            if latest["presentation_state"] == state_key and latest["linked_status"] == "presenting":
+                self._change(cn, latest, presentation_request_id=presentation["request_id"],
+                             presentation_expires_at=min(presentation["expires_at"], utcnow() + PRESENTATION_TTL),
+                             presentation_enc=self.secrets.encrypt(
+                                 {"url": presentation["url"], "qr_code": presentation["qr_code"]}))
+                self._audit(cn, latest, "presentation_requested")
+            return self._public(latest) if latest["session_hash"] == session_hash(token) else {"stage": "start"}
+
+    def presentation_callback(self, body: dict) -> str | None:
+        """Handle a Verified ID callback. Returns a workflow ID when its TAP must now be issued."""
+        state, request_id, status = body.get("state"), body.get("requestId"), body.get("requestStatus")
+        if not all(isinstance(value, str) and 0 < len(value) <= 256 for value in (state, request_id, status)):
+            return None
+        state_key = self.secrets.digest("vid-state", state)
+        now = utcnow()
+        with self.engine.begin() as cn:
+            found = cn.execute(select(workflows).where(workflows.c.presentation_state == state_key)
+                               .with_for_update()).mappings().first()
+            if found is None:
+                return None
+            row = row_dict(found)
+            self._expire(cn, row, now)
+            if (row["stage"] not in {"contact", "verify"} or row["linked_status"] not in LINKED_ACTIVE
+                    or row["presentation_state"] != state_key
+                    or (row["presentation_request_id"] and not hmac.compare_digest(
+                        row["presentation_request_id"].encode(), request_id.encode()))):
+                return None
+            if status == "request_retrieved":
+                if row["linked_status"] == "presenting":
+                    self._change(cn, row, linked_status="retrieved")
+                    self._audit(cn, row, "presentation_retrieved")
+                return None
+            if status not in {"presentation_verified", "presentation_error"}:
+                return None
+            profile = self._profile(row)
+            failure = ("presentation_error" if status == "presentation_error"
+                       else self._presentation_failure(body, profile.get("linked_names") or {}))
+            if failure:
+                logger.warning("Brew presentation not accepted workflow=%s check=%s", row["id"], failure)
+                self._change(cn, row, linked_status="failed", presentation_state=None, presentation_enc=None,
+                             reason=LINKED_REJECTED)
+                self._audit(cn, row, "presentation_rejected")
+                return None
+            names = profile.get("linked_names") or {}
+            actor = {"oid": profile["linked_identity"], "name": LINKED_APPROVER, "upn": names.get("userPrincipalName")}
+            subject = {key: profile.get(key) for key in ("id", "userPrincipalName", "displayName")}
+            self._change(cn, row, stage="issuing", verified_at=now, issuing_at=now,
+                         guard_until=max(row["expires_at"], now + timedelta(minutes=self.cfg.brew_tap_minutes + 5)),
+                         expires_at=row["created_at"] + WORKFLOW_TTL, linked_status="verified",
+                         presentation_state=None, presentation_enc=None, otp_hash=None, otp_expires_at=None,
+                         reason=None, subject_enc=self.secrets.encrypt(subject), verified_contact_label=LINKED_LABEL,
+                         approver_oid=actor["oid"], approver_name=LINKED_APPROVER, approver_upn=actor["upn"],
+                         decided_at=now, decision_reason=LINKED_REASON)
+            self._audit(cn, row, "linked_verified", actor)
+            return row["id"]
+
+    def _presentation_failure(self, body: dict, names: dict) -> str | None:
+        items = body.get("verifiedCredentialsData")
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            return "credential_count"
+        item = items[0]
+        if item.get("issuer") != self.cfg.brew_vid_accepted_issuer:
+            return "issuer"
+        types = item.get("type")
+        if not isinstance(types, list) or self.cfg.brew_vid_credential_type not in types:
+            return "type"
+        credential_state = item.get("credentialState")
+        if not isinstance(credential_state, dict) or credential_state.get("revocationStatus") != "VALID":
+            return "revocation"
+        face_check = item.get("faceCheck")
+        score = face_check.get("matchConfidenceScore") if isinstance(face_check, dict) else None
+        if (isinstance(score, bool) or not isinstance(score, (int, float))
+                or score < self.cfg.brew_vid_face_check_threshold):
+            return "face_check"
+        expiration = item.get("expirationDate")
+        if expiration is not None:
+            try:
+                expires = datetime.fromisoformat(str(expiration).replace("Z", "+00:00"))
+            except ValueError:
+                return "expiration"
+            if (expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)) <= utcnow():
+                return "expiration"
+        claims = item.get("claims")
+        if not isinstance(claims, dict) or not identity_names_match(
+                names.get("givenName"), names.get("surname"), claims):
+            return "name"
+        return None
+
+    def issue_linked(self, workflow_id: str) -> None:
+        with self.engine.begin() as cn:
+            found = cn.execute(select(workflows).where(workflows.c.id == workflow_id)
+                               .with_for_update()).mappings().first()
+            if found is None:
+                return
+            row = row_dict(found)
+            if row["stage"] != "issuing" or row["linked_status"] != "verified" or row["tap_enc"]:
+                return
+            profile = self._profile(row)
+        identity_oid = profile.get("linked_identity") or ""
+        names = profile.get("linked_names") or {}
+        actor = {"oid": identity_oid, "name": LINKED_APPROVER, "upn": names.get("userPrincipalName")}
+
+        def still_linked() -> bool:
+            identity = self.gateway.profile(identity_oid)
+            target = self._linked_target(profile["id"])
+            return bool(identity and identity.get("accountEnabled") is True
+                        and target and target.casefold() == identity_oid.casefold()
+                        and self.gateway.member(identity_oid, self.cfg.brew_linked_identity_group_id))
+
+        self._issue_reserved(workflow_id, profile, actor, row["expires_at"], None, still_linked, "linked_issued")
