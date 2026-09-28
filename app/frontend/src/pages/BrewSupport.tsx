@@ -119,7 +119,9 @@ export default function BrewSupport() {
         const next = await brewRequest<BrewSession>("/session");
         if (mounted.current) {
           setSession(next);
-          if (next.stage === "pending" || next.stage === "issuing") setRefresh((v) => v + 1);
+          if (next.stage === "pending" || next.stage === "issuing" || linkedActive(next.linked)) {
+            setRefresh((v) => v + 1);
+          }
         }
       } catch {
         if (mounted.current) setSession(null);

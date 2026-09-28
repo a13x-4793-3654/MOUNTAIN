@@ -1606,6 +1606,28 @@ class LinkedFlowTests(LinkedFixture, unittest.TestCase):
         self.assertEqual(approval["stage"], "approved")
         self.assertEqual(self.service.session(token)["tap"], TAP)
 
+    def test_leaving_route_c_closes_its_request_and_ignores_late_results(self):
+        token, state, request_id = self.presenting()
+        result = self.service.send_code(token, self.ip, self.service.session(token)["contacts"][0]["id"])
+        self.assertEqual(result["stage"], "verify")
+        self.service.verify(token, self.ip, self.gateway.otp_calls[-1][1])
+        row = self.row()
+        self.assertEqual((row["stage"], row["linked_status"], row["presentation_state"]), ("pending", "closed", None))
+        self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id)))
+        self.assertEqual(self.gateway.tap_calls, 0)
+        self.reset_state()
+        token, state, request_id = self.presenting()
+        self.service.reset(token, self.ip)
+        row = self.row()
+        self.assertEqual((row["stage"], row["linked_status"], row["presentation_state"]), ("expired", "closed", None))
+        self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id)))
+        # An abandoned presentation never keeps matching the periodic cleanup.
+        self.change(expires_at=utcnow() - timedelta(minutes=1), presentation_expires_at=utcnow() - timedelta(minutes=1))
+        for _ in range(3):
+            self.service.sweep()
+        self.assertEqual(self.events().count("presentation_expired"), 0)
+        self.assertEqual(self.row()["linked_status"], "closed")
+
 
 class IdentityNameMatchTests(unittest.TestCase):
     def test_accepts_order_width_and_full_name_variants(self):

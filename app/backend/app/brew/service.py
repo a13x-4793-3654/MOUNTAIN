@@ -130,6 +130,10 @@ class BrewService:
         cn.execute(update(workflows).where(workflows.c.id == row["id"]).values(**values))
         row.update(values)
 
+    def _close_linked(self, cn, row: dict) -> None:
+        if row.get("linked_status") in LINKED_ACTIVE:
+            self._change(cn, row, linked_status="closed", presentation_state=None, presentation_enc=None)
+
     def _audit(self, cn, row: dict, event: str, actor: dict | None = None) -> None:
         actor = actor or {}
         cn.execute(insert(audit).values(id=str(uuid4()), workflow_id=row["id"], event=event,
@@ -184,6 +188,9 @@ class BrewService:
                 and row["presentation_expires_at"] and aware(row["presentation_expires_at"]) <= now):
             self._change(cn, row, linked_status="expired", presentation_state=None, presentation_enc=None)
             self._audit(cn, row, "presentation_expired")
+        elif row["stage"] not in {"contact", "verify"} and row["linked_status"] in LINKED_ACTIVE:
+            # Route B, a reset, a lock or workflow expiry ended the request; later results are ignored.
+            self._change(cn, row, linked_status="closed", presentation_state=None, presentation_enc=None)
         if row["active_account_key"] and (
             (row["guard_until"] and row["guard_until"] <= now)
             or (row["stage"] not in ACTIVE_STAGES and not row["guard_until"])
@@ -201,7 +208,8 @@ class BrewService:
                 and_(workflows.c.stage == "issuing", workflows.c.issuing_at <= now - ISSUING_TIMEOUT),
                 and_(workflows.c.active_account_key.is_not(None), workflows.c.guard_until <= now),
                 and_(workflows.c.otp_hash.is_not(None), workflows.c.otp_expires_at <= now),
-                and_(workflows.c.linked_status.in_(LINKED_ACTIVE), workflows.c.presentation_expires_at <= now),
+                and_(workflows.c.stage.in_(("contact", "verify")), workflows.c.linked_status.in_(LINKED_ACTIVE),
+                     workflows.c.presentation_expires_at <= now),
             )).limit(500).with_for_update(skip_locked=True)).mappings().all()
             for found in candidates:
                 self._expire(cn, row_dict(found), now)
@@ -484,6 +492,7 @@ class BrewService:
                     self._change(cn, row, stage="locked", otp_hash=None, profile_enc=None, contact_id=None,
                                  active_account_key=None, active_target_key=None,
                                  reason="本人確認コードを5回誤入力したため、この復旧申請をロックしました。")
+                    self._close_linked(cn, row)
                     self._audit(cn, row, "workflow_locked")
                 else:
                     error = HTTPException(400, "本人確認コードが正しくありません。")
@@ -495,6 +504,7 @@ class BrewService:
                              subject_enc=self.secrets.encrypt(
                                  {key: profile.get(key) for key in ("id", "userPrincipalName", "displayName")}),
                              verified_contact_label=selected["label"])
+                self._close_linked(cn, row)
                 self._audit(cn, row, "pending")
                 self._notify(cn, row, "pending")
             result = self._public(row)
@@ -513,6 +523,7 @@ class BrewService:
                     self._change(cn, row, stage="expired", active_account_key=None, active_target_key=None,
                                  profile_enc=None, otp_hash=None, otp_expires_at=None, contact_id=None,
                                  presentation_state=None, presentation_enc=None)
+                    self._close_linked(cn, row)
                 self._audit(cn, row, "session_reset")
         return {"stage": "start"}
 

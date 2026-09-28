@@ -409,3 +409,36 @@ test("route C shows retries and exhaustion, and hides route B without registered
   await expect(page.getByRole("heading", { name: "確認コードの送信先" })).toHaveCount(0);
   expect(api.calls.some((call) => call.path === "/api/brew/linked")).toBeFalsy();
 });
+
+test("route C keeps checking after a slow sign-in request so an issued TAP is still shown", async ({ page }) => {
+  let session: BrewSession = { stage: "contact", contacts, linked: { status: "available", attempts_left: 3 } };
+  await page.route(apiUrl, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/config") return route.fulfill({ json: linkedConfig });
+    if (path.endsWith("/linked")) {
+      session = {
+        stage: "contact", contacts, linked: {
+          status: "presenting", attempts_left: 2, expires_at: expires(),
+          qr_code: "data:image/png;base64,iVBORw0KGgo=", url: "openid-vc://?request_uri=https://verifiedid.example.test/r",
+        },
+      };
+      return route.fulfill({ status: 504, json: { detail: "Gateway Timeout" } });
+    }
+    await route.fulfill({ json: session, headers: { "Cache-Control": "no-store" } });
+  });
+  await page.goto("/brew");
+  await expect(page.getByRole("button", { name: "本人確認用アカウントでサインイン", exact: true })).toBeVisible();
+  await page.evaluate(async () => {
+    const configPath = "/src/auth/runtimeConfig.ts";
+    const msalPath = "/src/auth/msal.ts";
+    await (await import(configPath)).loadRuntimeConfig();
+    const msal = await (await import(msalPath)).initMsal();
+    msal.loginPopup = async () => ({ accessToken: "identity-account-token", account: { homeAccountId: "identity" } });
+    msal.clearCache = async () => undefined;
+  });
+  await page.getByRole("button", { name: "本人確認用アカウントでサインイン", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("Gateway Timeout");
+  await expect(page.getByRole("img", { name: "Verified ID を提示するための QR コード" })).toBeVisible();
+  session = { stage: "approved", request_id: "request-123", tap: "Late-TAP-123", tap_expires_at: expires() };
+  await expect(page.getByLabel("あなたの TAP")).toHaveValue("Late-TAP-123", { timeout: 10000 });
+});
