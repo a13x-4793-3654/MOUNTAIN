@@ -119,6 +119,10 @@ export default function BrewSupport() {
 
   const submitIdentity = (event: FormEvent) => {
     event.preventDefault();
+    if (!givenName.trim() && !surname.trim()) {
+      setError("姓または名を入力してください。");
+      return;
+    }
     void update("/start", { upn: upn.trim(), given_name: givenName.trim(), surname: surname.trim() });
   };
   const stage = session?.stage;
@@ -189,15 +193,18 @@ export default function BrewSupport() {
                 onChange={(_, d) => setUpn(d.value)} />
             </Field>
             <div className={s.names}>
-              <Field label="姓" required>
+              <Field label="姓">
                 <Input autoComplete="family-name" value={surname} maxLength={100}
-                  required disabled={busy} onChange={(_, d) => setSurname(d.value)} />
+                  aria-describedby="brew-name-hint" disabled={busy} onChange={(_, d) => setSurname(d.value)} />
               </Field>
-              <Field label="名" required>
+              <Field label="名">
                 <Input autoComplete="given-name" value={givenName} maxLength={100}
-                  required disabled={busy} onChange={(_, d) => setGivenName(d.value)} />
+                  aria-describedby="brew-name-hint" disabled={busy} onChange={(_, d) => setGivenName(d.value)} />
               </Field>
             </div>
+            <p id="brew-name-hint" className={s.sub}>
+              アカウントに姓または名が登録されていない場合は、その欄を空欄のままにしてください。
+            </p>
             <Button appearance="primary" type="submit" disabled={busy}>登録済みの連絡先を確認</Button>
           </form>
         )}

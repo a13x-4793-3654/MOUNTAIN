@@ -47,6 +47,11 @@ def row_dict(row) -> dict:
     return result
 
 
+def registered_name(value) -> str:
+    # AD accounts may hold a space for an unused name part; Entra then returns null.
+    return value.strip() if isinstance(value, str) else ""
+
+
 def exclude_upn_email(contacts: list[dict], upn: str) -> list[dict]:
     upn = normalize_upn(upn)
     return [item for item in contacts
@@ -258,8 +263,9 @@ class BrewService:
             profile = self.gateway.profile(upn)
             eligible = (profile and profile.get("accountEnabled") is True
                         and normalize_upn(profile.get("userPrincipalName", "")) == upn
-                        and profile.get("givenName") == given_name.strip()
-                        and profile.get("surname") == surname.strip())
+                        and (given_name.strip() or surname.strip()) != ""
+                        and registered_name(profile.get("givenName")) == given_name.strip()
+                        and registered_name(profile.get("surname")) == surname.strip())
             if not eligible or not self.gateway.member(profile["id"], self.cfg.brew_identity_group_id):
                 raise HTTPException(400, MISMATCH)
         except ProviderError as exc:

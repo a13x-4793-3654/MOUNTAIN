@@ -190,8 +190,12 @@ class FlowTests(FlowFixture, unittest.TestCase):
 
     def test_mismatch_and_ineligible_do_not_reveal_profile(self):
         for changes, names in (({}, ("Wrong", "Applicant")), ({"accountEnabled": False}, ("Test", "Applicant")),
-                               ({"userPrincipalName": "different@example.test"}, ("Test", "Applicant"))):
+                               ({"userPrincipalName": "different@example.test"}, ("Test", "Applicant")),
+                               ({}, ("", "Applicant")), ({}, ("Test", "")),
+                               ({"givenName": None}, ("Test", "Applicant")),
+                               ({"givenName": None, "surname": None}, ("", ""))):
             with self.subTest(changes=changes, names=names):
+                self.clear_rates()
                 self.gateway.person = {**PROFILE, **changes}
                 with self.assertRaises(HTTPException) as caught:
                     self.service.start(None, self.ip, "applicant@example.test", *names)
@@ -203,6 +207,22 @@ class FlowTests(FlowFixture, unittest.TestCase):
             self.start()
         with self.engine.begin() as cn:
             self.assertEqual(cn.execute(select(workflows)).all(), [])
+
+    def clear_rates(self):
+        with self.engine.begin() as cn:
+            cn.execute(rates.delete())
+
+    def test_unregistered_name_part_can_be_left_blank(self):
+        # AD keeps a space for an unused name part; Entra returns null or whitespace.
+        for registered in (None, "", " ", "\u3000"):
+            for entered in ("", " ", "\u3000"):
+                with self.subTest(registered=registered, entered=entered):
+                    self.clear_rates()
+                    self.gateway.person = {**PROFILE, "givenName": registered}
+                    result, token = self.service.start(None, self.ip, "applicant@example.test", entered, " Applicant ")
+                    self.assertEqual(result["stage"], "contact")
+                    self.service.reset(token, self.ip)
+        self.gateway.person = copy.deepcopy(PROFILE)
 
     def test_contacts_come_only_from_registered_registry(self):
         result, token = self.start()
@@ -695,6 +715,18 @@ class RouteTests(RouteFixture, unittest.TestCase):
             for key, value in SECURITY_HEADERS.items():
                 self.assertEqual(response.headers[key], value)
             self.assertNotIn("secret-invalid", response.text)
+
+    def test_start_accepts_one_blank_name_part_but_not_both(self):
+        self.gateway.person = {**PROFILE, "givenName": None}
+        blank = self.client.post("/api/brew/start", headers=self.headers,
+                                 json={"upn": PROFILE["userPrincipalName"], "given_name": " ", "surname": "\u3000"})
+        self.assertEqual(blank.status_code, 422)
+        self.assertNotIn(PROFILE["userPrincipalName"], blank.text)
+        self.assertEqual(self.gateway.member_calls, [])
+        response = self.client.post("/api/brew/start", headers=self.headers,
+                                    json={"upn": PROFILE["userPrincipalName"], "given_name": "", "surname": "Applicant"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["stage"], "contact")
 
     def test_absent_session_and_no_id_only_public_endpoint(self):
         self.assertEqual(self.client.get("/api/brew/session").json(), {"stage": "start"})

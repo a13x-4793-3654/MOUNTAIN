@@ -71,6 +71,22 @@ test("public recovery works without MOUNTAIN config, tokens, or user permissions
   await expect(page.getByLabel("あなたの TAP")).toHaveCount(0);
 });
 
+test("an unregistered name part can be left blank, but not both", async ({ page }) => {
+  const api = await mockBrew(page);
+  await page.goto("/brew");
+  await page.getByLabel("ユーザー名（UPN）").fill("single-name@example.test");
+  await expect(page.getByText("その欄を空欄のままにしてください", { exact: false })).toBeVisible();
+  await page.getByRole("textbox", { name: "名", exact: true }).fill("\u3000");
+  await page.getByRole("button", { name: "登録済みの連絡先を確認" }).click();
+  await expect(page.getByRole("alert")).toContainText("姓または名を入力してください。");
+  expect(api.calls.some((c) => c.path.endsWith("/start"))).toBeFalsy();
+  await page.getByRole("textbox", { name: "姓", exact: true }).fill("山田");
+  await page.getByRole("button", { name: "登録済みの連絡先を確認" }).click();
+  await expect(page.getByRole("heading", { name: "確認コードの送信先" })).toBeVisible();
+  expect(api.calls.find((c) => c.path.endsWith("/start"))?.body)
+    .toEqual({ upn: "single-name@example.test", given_name: "", surname: "山田" });
+});
+
 test("a reloaded verification session can resend only a registered contact", async ({ page }) => {
   const api = await mockBrew(page, {
     stage: "verify", contacts, contact_label: contacts[1].label, otp_expires_at: expires(),

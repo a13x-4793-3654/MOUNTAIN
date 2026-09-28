@@ -119,13 +119,14 @@ class Body(BaseModel):
 
 class StartBody(Body):
     upn: str = Field(min_length=3, max_length=320, pattern=r"^[^\s@]+@[^\s@]+$")
-    given_name: str = Field(min_length=1, max_length=128)
-    surname: str = Field(min_length=1, max_length=128)
+    # One part may be empty only when that part is not registered for the account.
+    given_name: str = Field(default="", max_length=128)
+    surname: str = Field(default="", max_length=128)
 
     @model_validator(mode="after")
     def names_not_blank(self):
-        if not self.given_name.strip() or not self.surname.strip():
-            raise ValueError("名と姓を入力してください。")
+        if not self.given_name.strip() and not self.surname.strip():
+            raise ValueError("名または姓を入力してください。")
         return self
 
 
