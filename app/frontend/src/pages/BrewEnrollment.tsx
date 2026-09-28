@@ -40,7 +40,7 @@ const requirements: Record<Enrollment["requirements"][number]["code"], string> =
 
 // Fail closed if the service returns something other than this preparation-only contract.
 function isPreparation(data: Enrollment): boolean {
-  return data?.stage === "preparation" && data.provider === "1Kosmos"
+  return data?.stage === "preparation" && data.provider === "AU10TIX"
     && [data.account?.oid, data.account?.upn, data.account?.name].every((value) => typeof value === "string" && !!value.trim())
     && data.credential_status === "unknown"
     && data.capabilities?.kyc_start === false && data.capabilities.face_check === false && data.capabilities.automatic_tap === false
@@ -131,7 +131,8 @@ function EnrollmentPreparation({ onSignOut, signOutError }: { onSignOut: () => v
     <BrewShell mode="enrollment">
       <h1 className={s.title}>Brew 本人確認の事前準備</h1>
       <p className={s.sub}>
-        フェーズ 1：情報確認のみ。1Kosmos を利用する初回登録・将来の復旧に向けた準備ページです。
+        フェーズ 1：情報確認のみ。AU10TIX を利用する初回登録・将来の復旧に向けた準備ページです。
+        本人確認の提供元は AU10TIX に統一しており、他の事業者へ振り分けることはありません。
         ご自身のアカウントと準備事項を確認できます。証明書の発行・本人確認・TAP 発行は行いません。
       </p>
       <p className={s.sub}>
@@ -191,13 +192,13 @@ function EnrollmentPreparation({ onSignOut, signOutError }: { onSignOut: () => v
               <ol className={s.list}>
                 <li className={s.item} aria-current="step">現在：このページでご自身のアカウントと準備事項を確認する。</li>
                 <li className={s.item}>IT 管理者が証明書の仕様・連携契約・料金を確認し、別途実装と有効化の承認を得る。</li>
-                <li className={s.item}>将来の初回登録（未提供）：作成済み Entra アカウントへの招待から 1Kosmos で本人確認し、
+                <li className={s.item}>将来の初回登録（未提供）：作成済み Entra アカウントへの招待から AU10TIX で本人確認し、
                   Verified ID を Authenticator に保存する。</li>
                 <li className={s.item}>将来の初回承認（未提供）：Verified ID の提示・Face Check 後、
                   MOUNTAIN 内で管理者と連続60秒以上のビデオ本人確認を行い、管理者の承認後に TAP を発行する。
                   両者が参加し申請者の映像が有効な時間だけを数え、切断・退室・映像停止で0秒に戻す。
                   60秒経過だけでは自動承認しない。</li>
-                <li>将来のルート A（未提供）：取得済みの Verified ID と Face Check による確認後、自動 TAP 発行につなぐ。</li>
+                <li>将来のルート A（未提供）：Microsoft Entra のアカウント回復で、AU10TIX の本人確認と Face Check の後に TAP を受け取る。</li>
               </ol>
             </section>
             <section className={s.card} aria-labelledby="enrollment-disabled">

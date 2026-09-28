@@ -864,12 +864,12 @@ class EnrollmentRouteTests(RouteFixture, unittest.TestCase):
         with patch.object(self.engine, "connect", side_effect=AssertionError("No portal persistence")), \
                 patch.object(self.gateway, "profile", wraps=self.gateway.profile) as profile:
             response = self.enrollment(params={
-                "oid": APPROVER, "upn": ACTOR["upn"], "credential_status": "verified", "provider": "AU10TIX",
+                "oid": APPROVER, "upn": ACTOR["upn"], "credential_status": "verified", "provider": "1Kosmos",
             })
         self.assertEqual(response.status_code, 200)
         profile.assert_called_once_with(APPLICANT)
         self.assertEqual(response.json(), {
-            "stage": "preparation", "provider": "1Kosmos",
+            "stage": "preparation", "provider": "AU10TIX",
             "account": {"oid": APPLICANT, "upn": PROFILE["userPrincipalName"], "name": PROFILE["displayName"]},
             "credential_status": "unknown",
             "capabilities": {"kyc_start": False, "face_check": False, "automatic_tap": False},

@@ -92,7 +92,8 @@ MOUNTAIN/
   申請は PostgreSQL に保存し、Vodka／SharePoint には依存しません。
   **既定は無効**です。有効化には [Brew の設定](docs/CONFIGURATION.md#brewサインイン復旧サポート) が必要です。
 - **本人確認の事前登録ポータル（準備段階）** — `/brew/enrollment` で Entra サインイン後、
-  本人のアカウントと 1Kosmos による初回登録・復旧の案内、未確定の連携要件を表示します。
+  本人のアカウントと AU10TIX による初回登録・復旧の案内、未確定の連携要件を表示します。
+  本人確認の事業者は AU10TIX に統一し、利用者ごとの振り分けは行いません。
   既存 Brew の復旧対象グループで制御し、MOUNTAIN の業務利用権限は必要ありません。
   `BREW_ENROLLMENT_ENABLED` は既定で無効。証明書の保有状態は未確認として扱い、
   **KYC・Face Check・自動 TAP 発行・書類や写真の保存は行いません**。

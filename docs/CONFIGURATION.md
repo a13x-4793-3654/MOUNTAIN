@@ -175,12 +175,12 @@ AD から Microsoft 365 へ同期される属性であっても、Graph の上�
 6. 電話通知を使う場合は既存 ALPS の Brew API と dialplan を設定します。
    電話で読み上げるのは **6 桁の本人確認コードだけ**です。英数字の TAP はブラウザで受け取ります。
 
-**1Kosmos 事前登録ポータル（準備段階）**
+**AU10TIX 事前登録ポータル（準備段階）**
 
 MOUNTAIN 内の `/brew/enrollment` は、将来の事前 KYC・Verified ID 発行に向けた
 **案内・参照専用**のポータルです。公開する場合は `BREW_ENROLLMENT_ENABLED=True` にして
 API を再起動します。既定は非表示・利用不可で、フロントの公開設定には表示可否だけを返します。
-このフラグを有効にしても、1Kosmos の利用契約や Face Check の課金設定は変更されません。
+このフラグを有効にしても、AU10TIX の利用契約や Face Check の課金設定は変更されません。
 
 サインイン後、`GET /api/brew/enrollment` が署名・発行者・対象 API・有効期限を検証した
 同一テナントのユーザートークンから `oid` を取得し、Graph で復旧対象グループへの所属と
@@ -190,7 +190,7 @@ API を再起動します。既定は非表示・利用不可で、フロント�
 承認グループへの所属は必要なく、ポータルの利用によって承認権限や業務権限が付与されることもありません。
 `AUTH_MODE=dev` による認証省略は認めません。
 
-この段階の API は常に `stage=preparation`、`provider=1Kosmos`、`credential_status=unknown` を返します。
+この段階の API は常に `stage=preparation`、`provider=AU10TIX`、`credential_status=unknown` を返します。
 実際の証明書の保有・登録状態は照会していないため、「未登録」「発行済み」とは判定しません。
 証明書仕様、Brew 連携の契約条件、料金の 3 項目は未確認と表示します。
 これは外部サービスの診断結果ではなく、この版で未確定・未実装の要件の案内です。
@@ -202,35 +202,75 @@ API とフロントエンドは一緒に更新してください。旧プロバ�
 
 KYC 開始・Face Check・自動 TAP 発行の capability はすべて `false` です。
 これらを開始する書き込み API や結果を受け取るコールバックは実装していません。
-1Kosmos・Verified ID・Face Check の呼び出し、KYC に伴う送信や課金、本人確認書類・写真・
+AU10TIX・Verified ID・Face Check の呼び出し、KYC に伴う送信や課金、本人確認書類・写真・
 証明書のアップロード／保存、アカウントとの紐づけ登録も行いません。
 ポータルの通信は既存の Entra サインインと Graph の本人・グループ照会のみで、
 本人情報の応答には `Cache-Control: no-store` など Brew 共通の保護を適用します。
 ポータルの参照は既存の復旧申請・OTP・承認状態を変更しません。
 
-**1Kosmos の契約有効化後に確認する事項**
+**本人確認（IDV）事業者の統一**
 
-Microsoft Security Store のサブスクリプションが有効でも、この準備画面から KYC を開始することはできません。
-1Kosmos の担当者と、購入済み契約での独自ポータル連携の利用権、IDV の有効化、
-本人確認の開始 URL／API と認証方式を確認してください。公開されているサンプルの手順だけで
-購入済みプランの利用権や追加契約の必要性を断定しません。
+Microsoft Security Store では 1Kosmos と AU10TIX のどちらも購入できますが、Brew の本人確認は
+**AU10TIX に統一**します。利用者ごとに事業者をランダムに振り分ける構成は採りません。
 
-1Kosmos の連携資料では、AdminX の Verification Flows で本人確認の流れを設定し、
-確認後に Verified ID を Authenticator に保存して、Entra の Presentation Request で提示する構成が案内されています。
-今回の用途では **KYC with Selfie** を前提に検討し、写真・生体確認のない Document Verification Only で代用しません。
-サンプルには 1Kosmos 側のユーザー登録とメール／OTP の手順があるため、会社アカウントにサインインできない
-新規利用者でも利用できる招待・連絡経路を別途確認する必要があります。
+- Entra ID のアカウント回復は、本人確認プロファイルごとに事業者を 1 つ割り当て、
+  対象グループと優先順位で使うプロファイルを決めます。ランダムに振り分ける設定はありません。
+- 事業者ごとに Verified ID の発行元（DID）と項目が異なります。振り分けると、失敗時の調査・問い合わせ先・
+  個人情報の預け先が 2 つになり、本人確認に失敗した人が通りやすい事業者を選び直せる余地も生じます。
+- 1Kosmos の Security Store プランは、Entra のアカウント回復だけが対象です。AU10TIX のプランは、
+  アカウント回復に加えて、Entra 標準の入社時の本人確認や Verified ID の再提示も対象にしています
+  （2026 年 9 月時点の掲載内容）。1 件あたりの料金に大きな差はありません。
+
+AU10TIX の Verified ID は、種類が `VerifiedIdentity`、発行元が `did:web:www.au10tix-vid.com` です。
+名・姓・氏名・生年月日・書類の種類と番号・有効期限・顔写真（Face Check 用）を含みます。
+MOUNTAIN から提示を要求する場合は、この発行元だけを信頼します。
+1Kosmos は本人確認プロファイルに使いません。AU10TIX の評価で問題がなければ、Security Store の契約を解約します。
+
+Security Store で購入したプランは、アカウント回復などの Entra の標準機能で使うためのものです。
+MOUNTAIN の独自画面から KYC を開始するには、事業者との直接契約と API 連携が別途必要です。
 秘密情報はフロントエンド・ログ・リポジトリに含めません。
 
-プラン名に Free Trial が含まれていても、無料枠・単価・再利用時の課金が確認できたとは扱いません。
-1Kosmos の料金と Face Check の料金・利用資格は分けて確認してください。
-参照: [1Kosmos Verified ID 連携](https://www.1kosmos.com/platform/resources/integrations/microsoft-entra-verified-id)、
-[発行・提示の設定手順](https://docs.1kosmos.com/identity-verification/verifiable-credentials/setting-up-microsoft-verified-id-integration)。
+**Verified ID・アカウント回復の構成（A 経路）**
 
-**今後の初回登録・復旧（未実装）**
+A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN ではなく
+**Microsoft Entra ID のアカウント回復（Account recovery）**で構成します。前提は次のとおりです。
+
+- 対象ユーザーごとの Entra ID P1 ライセンス
+- Verified ID の設定（組織の DID とドメインの確認）が完了していること
+- Face Check。Entra Suite がない場合は、Verified ID の概要画面の「アドオン」で Face Check を有効にし、
+  課金用の Azure サブスクリプションを関連付けます。アドオンは Verified ID のオーソリティ単位です。
+  Verified ID を設定し直した場合は、新しいオーソリティで改めて有効にします。
+- 構成する管理者に、認証管理者以上のロールと、課金用サブスクリプションの共同作成者ロール
+
+手順：
+
+1. **認証方法のポリシー**：一時アクセス パス（TAP）とパスキー（FIDO2）の対象に、回復の対象グループを含めます。
+   回復では必ず TAP が発行され、その後にパスキーの登録を求めます。
+2. **氏名の照合**：身分証の名・姓と、Entra の「名」「姓」だけを照合します。表示名や UPN は使いません。
+   名・姓が空欄のユーザーは回復できません。AD から同期しているユーザーは AD 側で修正します。
+   日本の運転免許証などは漢字、パスポートはローマ字で氏名が記載されます。
+   Entra の表記と同じ文字種の書類を使うよう案内してください。
+3. **プロファイルの作成**：Entra 管理センターの「Entra ID」→「アカウントの回復」→「プロファイル」→「追加」で作成します。
+   - 回復モード：**評価（Evaluation）**
+   - 対象：少人数の検証用グループ。TAP とパスキーの対象にも含めます。緊急用アカウントと高権限の管理者は除外します。
+   - 事業者：**AU10TIX**
+   - 照合の信頼度：**Relaxed**。同姓同名の利用者がいる場合は、カスタム認証拡張で社員番号などを追加で照合します。
+4. **評価モードでの確認**：検証用ユーザーが、サインイン画面の「その他のサインイン方法」→「アカウントを回復する」から、
+   AU10TIX の本人確認、Authenticator への Verified ID の保存、Face Check まで進められることを確認します。
+   評価モードでは TAP は発行されません。回復の選択肢は、過去にサインインしたことがあるアカウントにだけ表示されます。
+5. **本番モードへの切り替え**：プロファイルを編集して回復モードを本番（Production）にし、
+   対象を Brew の復旧対象グループに広げます。
+6. **条件付きアクセス**：回復中にも適用されます。レポート専用のポリシーは、サインインログで影響を確認してから有効にします。
+
+参照: [アカウント回復の概要](https://learn.microsoft.com/entra/identity/authentication/concept-account-recovery-overview)、
+[アカウント回復の構成](https://learn.microsoft.com/entra/identity/authentication/how-to-account-recovery-enable)、
+[Face Check](https://learn.microsoft.com/entra/verified-id/using-facecheck)、
+[IDV パートナー](https://learn.microsoft.com/entra/verified-id/idv-partners)。
+
+**今後の初回登録（未実装）**
 
 初回登録は、作成済み Entra アカウントに対する管理者発行の招待を入口にする計画です。
-「1Kosmos で KYC → Verified ID を Authenticator に保存 → 提示と Face Check →
+「AU10TIX で KYC → Verified ID を Authenticator に保存 → 提示と Face Check →
 MOUNTAIN 内のビデオ本人確認 → 管理者承認 → 一回限りの TAP → 初回サインイン・認証方法登録」とします。
 ビデオ本人確認は、管理者と申請者が参加し、申請者の映像が有効な状態で **連続60秒以上**が必要です。
 待機時間は含めず、切断・退室・映像停止で0秒に戻します。60秒経過だけでは自動承認せず、
@@ -238,11 +278,10 @@ MOUNTAIN 内のビデオ本人確認 → 管理者承認 → 一回限りの TAP
 ブラウザのタイマーや「実施済み」の申告だけでは代用しない設計です。
 これらの招待・通話・承認処理はこの版にはなく、現在のポータルの Entra サインイン要件も緩和しません。
 
-登録後の A 経路は「対象アカウントと安全に紐づけた証明書の再利用と Face Check →
-条件を満たした場合に自動 TAP 発行」です。独自ポータルからの事前発行方法、
-発行元・写真クレーム・有効期限・失効・紐づけの仕様、再利用条件と料金は確定していません。
-Entra 標準の Account Recovery へ自動的に切り替えたり、直接 API 契約を追加したりする機能はありません。
-これらの条件を確定したうえで、外部連携は別段階で実装・有効化します。
+Entra のアカウント回復は、サインインしたことがあるアカウントが対象のため、初回登録には使えません。
+MOUNTAIN から AU10TIX の本人確認を開始する方法・利用権・料金と、証明書の有効期限・失効・
+アカウントとの紐づけの仕様は、AU10TIX との直接契約の要否を含めて別途確認します。
+A 経路は上記の Entra のアカウント回復で提供し、MOUNTAIN からプロファイルや TAP を操作する機能はありません。
 既存 B 経路の「電話 **または** メールの OTP → 人手承認 → TAP」と UPN メール除外は維持します。
 
 **電話の確認コード送信が 502 になる場合**
