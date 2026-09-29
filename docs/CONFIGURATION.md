@@ -238,8 +238,8 @@ Microsoft Security Store では複数の事業者を購入できますが、Brew
 表にない発行元は「Verified ID」と表示し、写真の項目は `photo` とします。
 Entra のアカウント回復のプロファイルでも、同じ事業者を選んでください。
 
-2026 年 9 月の評価では、AU10TIX で日本の運転免許証とマイナンバーカードを読み取れなかったため、
-本番では 1Kosmos を使っています。事業者の評価では次の点に注意してください。
+本番では AU10TIX を使っています（2026 年 9 月時点）。評価では、日本の運転免許証の読み取りが何度か失敗した後に成功しました。
+読み取りに失敗する場合は、照明の反射を避けて撮影し直すよう案内してください。事業者の評価では次の点にも注意してください。
 
 - 海外の事業者は、日本国内の身分証の読み取りに対応していない場合があります。
   パスポートは読み取れる可能性が高いものの、氏名がローマ字になるため、Entra の名・姓（漢字）と一致しません。
@@ -278,7 +278,7 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
 3. **プロファイルの作成**：Entra 管理センターの「Entra ID」→「アカウントの回復」→「プロファイル」→「追加」で作成します。
    - 回復モード：**評価（Evaluation）**
    - 対象：少人数の検証用グループ。TAP とパスキーの対象にも含めます。緊急用アカウントと高権限の管理者は除外します。
-   - 事業者：`BREW_VID_ACCEPTED_ISSUER` と同じ事業者（現在は **1Kosmos**）
+   - 事業者：`BREW_VID_ACCEPTED_ISSUER` と同じ事業者（現在は **AU10TIX**）
    - 照合の信頼度：**Relaxed**。同姓同名の利用者がいる場合は、カスタム認証拡張で社員番号などを追加で照合します。
 4. **評価モードでの確認**：検証用ユーザーが、サインイン画面の「その他のサインイン方法」→「アカウントを回復する」から、
    事業者での本人確認、Authenticator への Verified ID の保存、Face Check まで進められることを確認します。
@@ -329,7 +329,7 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
 | `BREW_VID_AUTHORITY` | 検証者として使う組織の Verified ID の DID（例：`did:web:...`） |
 | `BREW_VID_CALLBACK_URL` | 結果を受け取る外部 URL。パスは `/api/brew/vid/callback` 固定 |
 | `BREW_VID_CALLBACK_KEY` | 結果通知に付ける秘密の値（32～128 文字の URL-safe な乱数）。サーバーで生成し、表示・記録しない |
-| `BREW_VID_ACCEPTED_ISSUER` / `BREW_VID_CREDENTIAL_TYPE` | 信頼する発行元の DID と種類。既定は AU10TIX の `did:web:www.au10tix-vid.com` / `VerifiedIdentity`。本番は 1Kosmos（上記の表）。画面の事業者名と写真の項目もこの値で決まる |
+| `BREW_VID_ACCEPTED_ISSUER` / `BREW_VID_CREDENTIAL_TYPE` | 信頼する発行元の DID と種類。既定は AU10TIX の `did:web:www.au10tix-vid.com` / `VerifiedIdentity`（本番も AU10TIX）。画面の事業者名と写真の項目もこの値で決まる |
 | `BREW_VID_FACE_CHECK_THRESHOLD` | Face Check の一致度のしきい値（50～100、既定 70） |
 
 Entra とネットワークの準備：
