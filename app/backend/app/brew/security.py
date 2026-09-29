@@ -85,6 +85,18 @@ def configuration_errors(cfg: Settings) -> list[str]:
 
 
 CALLBACK_PATH = COOKIE_PATH + "/vid/callback"
+# Microsoft Security Store identity verification partners, keyed by credential issuer DID:
+# display name and the claim holding the photo used for Face Check (read from each manifest).
+IDV_PARTNERS = {
+    "did:web:www.au10tix-vid.com": ("AU10TIX", "photo"),
+    "did:web:identity.1kosmos.net": ("1Kosmos", "photo"),
+    "did:web:entra-global-payasyougo.us.did.idemia.io": ("IDEMIA", "portrait"),
+}
+
+
+def idv_partner(cfg: Settings) -> tuple[str, str]:
+    """Display name and photo claim of the configured issuer; unknown issuers get generic values."""
+    return IDV_PARTNERS.get(cfg.brew_vid_accepted_issuer, ("Verified ID", "photo"))
 
 
 def linked_configuration_errors(cfg: Settings) -> list[str]:

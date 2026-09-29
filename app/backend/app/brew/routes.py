@@ -25,7 +25,8 @@ from ..db import engine
 from .gateway import ProviderError
 from .schema import ensure_brew_schema
 from .security import (
-    CALLBACK_PATH, COOKIE_NAME, COOKIE_PATH, SECURITY_HEADERS, configuration_errors, linked_configuration_errors,
+    CALLBACK_PATH, COOKIE_NAME, COOKIE_PATH, SECURITY_HEADERS, configuration_errors, idv_partner,
+    linked_configuration_errors,
 )
 from .service import BrewService, WORKFLOW_TTL
 
@@ -175,7 +176,8 @@ class EnrollmentRequirement(BaseModel):
 
 class EnrollmentStatus(BaseModel):
     stage: Literal["preparation"] = "preparation"
-    provider: Literal["AU10TIX"] = "AU10TIX"
+    # Display name of the configured identity verification partner (BREW_VID_ACCEPTED_ISSUER).
+    provider: str
     account: EnrollmentAccount
     credential_status: Literal["unknown"] = "unknown"
     capabilities: EnrollmentCapabilities = Field(default_factory=EnrollmentCapabilities)
@@ -200,7 +202,7 @@ def session(request: Request, service: BrewService = Depends(get_service)):
 @router.get("/enrollment", response_model=EnrollmentStatus)
 def enrollment(account: dict = Depends(require_enrollee)):
     # No issuance, credential lookup or callback is available in this preparation phase.
-    return EnrollmentStatus(account=EnrollmentAccount(**account), requirements=[
+    return EnrollmentStatus(provider=idv_partner(settings)[0], account=EnrollmentAccount(**account), requirements=[
         EnrollmentRequirement(code="credential_specification"),
         EnrollmentRequirement(code="integration_contract"),
         EnrollmentRequirement(code="pricing"),

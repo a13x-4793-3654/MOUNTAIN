@@ -31,7 +31,7 @@ from app.brew import routes
 from app.brew.gateway import Gateway, ProviderError
 from app.brew.schema import HISTORY_COLUMNS, audit, ensure_brew_schema, metadata, rates, workflows
 from app.brew.security import (
-    COOKIE_NAME, SECURITY_HEADERS, Secrets, configuration_errors, linked_configuration_errors,
+    COOKIE_NAME, SECURITY_HEADERS, Secrets, configuration_errors, idv_partner, linked_configuration_errors,
 )
 from app.brew.service import BrewService, aware, identity_names_match, registered_contacts, utcnow
 from app.config import Settings
@@ -965,6 +965,12 @@ class EnrollmentRouteTests(RouteFixture, unittest.TestCase):
         self.assertEqual(self.gateway.member_calls, [(APPLICANT, IDENTITY_GROUP)])
         self.assert_no_portal_writes()
 
+    def test_preparation_status_names_the_configured_identity_verification_partner(self):
+        self.cfg.brew_vid_accepted_issuer = "did:web:identity.1kosmos.net"
+        response = self.enrollment(params={"provider": "AU10TIX"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["provider"], "1Kosmos")
+
     def assert_no_portal_writes(self):
         self.assertEqual(self.gateway.otp_calls, [])
         self.assertEqual(self.gateway.mail_calls, [])
@@ -1419,7 +1425,7 @@ class LinkedFixture(FlowFixture):
 class LinkedFlowTests(LinkedFixture, unittest.TestCase):
     def test_linked_account_offers_identity_verification_alongside_route_b(self):
         result, _ = self.start()
-        self.assertEqual(result["linked"], {"status": "available", "attempts_left": 3})
+        self.assertEqual(result["linked"], {"status": "available", "attempts_left": 3, "provider": "AU10TIX"})
         self.assertTrue(result["contacts"])
         self.assertNotIn(IDENTITY, json.dumps(result, default=str))
         self.assertNotIn(IDENTITY_PROFILE["userPrincipalName"], json.dumps(result, default=str))
@@ -1504,7 +1510,7 @@ class LinkedFlowTests(LinkedFixture, unittest.TestCase):
             with self.assertRaises(HTTPException) as caught:
                 self.service.linked_sign_in(token, self.ip, self.actor)
             self.assertEqual(caught.exception.status_code, 502)
-        self.assertEqual(self.service.session(token)["linked"], {"status": "exhausted", "attempts_left": 0})
+        self.assertEqual(self.service.session(token)["linked"], {"status": "exhausted", "attempts_left": 0, "provider": "AU10TIX"})
         with self.assertRaises(HTTPException) as caught:
             self.service.linked_sign_in(token, self.ip, self.actor)
         self.assertEqual(caught.exception.status_code, 429)
@@ -1554,8 +1560,9 @@ class LinkedFlowTests(LinkedFixture, unittest.TestCase):
                 self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id, **change)))
                 session = self.service.session(token)
                 self.assertEqual(session["stage"], "contact")
-                self.assertEqual(session["linked"], {"status": "failed", "attempts_left": 2})
+                self.assertEqual(session["linked"], {"status": "failed", "attempts_left": 2, "provider": "AU10TIX"})
                 self.assertIn("Verified ID の確認に失敗しました", session["reason"])
+                self.assertIn("AU10TIX の Verified ID", session["reason"])
                 self.assertEqual(self.gateway.tap_calls, 0)
         self.reset_state()
         token, state, request_id = self.presenting()
@@ -1569,7 +1576,7 @@ class LinkedFlowTests(LinkedFixture, unittest.TestCase):
         error = {"requestId": "request-2-0000", "requestStatus": "presentation_error",
                  "state": self.gateway.presentation_calls[-1], "error": {"code": "claimValidationError"}}
         self.assertIsNone(self.service.presentation_callback(error))
-        self.assertEqual(self.service.session(token)["linked"], {"status": "failed", "attempts_left": 1})
+        self.assertEqual(self.service.session(token)["linked"], {"status": "failed", "attempts_left": 1, "provider": "AU10TIX"})
 
     def test_callbacks_for_unknown_state_or_request_are_ignored(self):
         token, state, request_id = self.presenting()
@@ -1583,7 +1590,7 @@ class LinkedFlowTests(LinkedFixture, unittest.TestCase):
     def test_expired_presentation_can_be_restarted_and_late_results_are_ignored(self):
         token, state, request_id = self.presenting()
         self.change(presentation_expires_at=utcnow() - timedelta(seconds=1))
-        self.assertEqual(self.service.session(token)["linked"], {"status": "expired", "attempts_left": 2})
+        self.assertEqual(self.service.session(token)["linked"], {"status": "expired", "attempts_left": 2, "provider": "AU10TIX"})
         self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id)))
         self.assertEqual(self.service.linked_sign_in(token, self.ip, self.actor)["linked"]["status"], "presenting")
 
@@ -1720,6 +1727,32 @@ class LinkedConfigurationTests(unittest.TestCase):
                          {"sourcePhotoClaimName": "photo", "matchConfidenceThreshold": 70})
         self.assertFalse(credential["configuration"]["validation"]["allowRevoked"])
         self.assertTrue(body["includeQRCode"])
+
+    def test_partner_name_and_photo_claim_follow_the_accepted_issuer(self):
+        for issuer, name, photo in (("did:web:www.au10tix-vid.com", "AU10TIX", "photo"),
+                                    ("did:web:identity.1kosmos.net", "1Kosmos", "photo"),
+                                    ("did:web:entra-global-payasyougo.us.did.idemia.io", "IDEMIA", "portrait"),
+                                    ("did:web:custom.example.test", "Verified ID", "photo")):
+            with self.subTest(issuer=issuer):
+                cfg = config(**{**LINKED_SETTINGS, "brew_vid_accepted_issuer": issuer})
+                self.assertEqual(idv_partner(cfg), (name, photo))
+                gateway = Gateway(cfg)
+                gateway._verified_id_cache = ("token", float("inf"))
+                sent = []
+                real_client = httpx.Client
+
+                def respond(request):
+                    sent.append(json.loads(request.content))
+                    return httpx.Response(201, json={"requestId": "0a1b2c3d-0000-4000-8000-000000000000",
+                                                     "url": "openid-vc://?request_uri=https://x.example.test/r",
+                                                     "expiry": int(time.time()) + 300})
+
+                with patch("app.brew.gateway.httpx.Client",
+                           side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs)):
+                    gateway.create_presentation("state")
+                credential = sent[0]["requestedCredentials"][0]
+                self.assertEqual(credential["acceptedIssuers"], [issuer])
+                self.assertEqual(credential["configuration"]["validation"]["faceCheck"]["sourcePhotoClaimName"], photo)
 
     def test_invalid_verified_id_responses_are_provider_errors(self):
         gateway = Gateway(config(**LINKED_SETTINGS))

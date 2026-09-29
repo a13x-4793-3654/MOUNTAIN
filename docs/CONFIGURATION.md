@@ -180,12 +180,12 @@ AD から Microsoft 365 へ同期される属性であっても、Graph の上�
 6. 電話通知を使う場合は既存 ALPS の Brew API と dialplan を設定します。
    電話で読み上げるのは **6 桁の本人確認コードだけ**です。英数字の TAP はブラウザで受け取ります。
 
-**AU10TIX 事前登録ポータル（準備段階）**
+**事前登録ポータル（準備段階）**
 
 MOUNTAIN 内の `/brew/enrollment` は、将来の事前 KYC・Verified ID 発行に向けた
 **案内・参照専用**のポータルです。公開する場合は `BREW_ENROLLMENT_ENABLED=True` にして
 API を再起動します。既定は非表示・利用不可で、フロントの公開設定には表示可否だけを返します。
-このフラグを有効にしても、AU10TIX の利用契約や Face Check の課金設定は変更されません。
+このフラグを有効にしても、本人確認事業者の利用契約や Face Check の課金設定は変更されません。
 
 サインイン後、`GET /api/brew/enrollment` が署名・発行者・対象 API・有効期限を検証した
 同一テナントのユーザートークンから `oid` を取得し、Graph で復旧対象グループへの所属と
@@ -195,19 +195,20 @@ API を再起動します。既定は非表示・利用不可で、フロント�
 承認グループへの所属は必要なく、ポータルの利用によって承認権限や業務権限が付与されることもありません。
 `AUTH_MODE=dev` による認証省略は認めません。
 
-この段階の API は常に `stage=preparation`、`provider=AU10TIX`、`credential_status=unknown` を返します。
+この段階の API は常に `stage=preparation`、`credential_status=unknown` を返し、`provider` には
+`BREW_VID_ACCEPTED_ISSUER` から決まる本人確認事業者の名前（下記）を返します。
 実際の証明書の保有・登録状態は照会していないため、「未登録」「発行済み」とは判定しません。
 証明書仕様、Brew 連携の契約条件、料金の 3 項目は未確認と表示します。
 これは外部サービスの診断結果ではなく、この版で未確定・未実装の要件の案内です。
 Security Store の購入・サブスクリプション有効化と、MOUNTAIN からの独自連携は別です。
 「未確認」はサブスクリプションが未有効化という意味ではなく、この API は契約状態を照会しません。
 Graph／認証の通信障害や対象外アカウントはエラーとして表示し、正常な準備状況に置き換えません。
-API とフロントエンドは一緒に更新してください。旧プロバイダーの応答や有効な操作を含む応答を受け取った場合は、
+API とフロントエンドは一緒に更新してください。事業者名がない応答や有効な操作を含む応答を受け取った場合は、
 フロントエンドが形式エラーとして扱い、アカウント情報や操作ボタンを表示しません。
 
 KYC 開始・Face Check・自動 TAP 発行の capability はすべて `false` です。
 これらを開始する書き込み API や結果を受け取るコールバックは実装していません。
-AU10TIX・Verified ID・Face Check の呼び出し、KYC に伴う送信や課金、本人確認書類・写真・
+本人確認事業者・Verified ID・Face Check の呼び出し、KYC に伴う送信や課金、本人確認書類・写真・
 証明書のアップロード／保存、アカウントとの紐づけ登録も行いません。
 ポータルの通信は既存の Entra サインインと Graph の本人・グループ照会のみで、
 本人情報の応答には `Cache-Control: no-store` など Brew 共通の保護を適用します。
@@ -215,23 +216,39 @@ AU10TIX・Verified ID・Face Check の呼び出し、KYC に伴う送信や課�
 
 **本人確認（IDV）事業者の統一**
 
-Microsoft Security Store では 1Kosmos と AU10TIX のどちらも購入できますが、Brew の本人確認は
-**AU10TIX に統一**します。利用者ごとに事業者をランダムに振り分ける構成は採りません。
+Microsoft Security Store では複数の事業者を購入できますが、Brew の本人確認は **1 社に統一**します。
+利用者ごとに事業者をランダムに振り分ける構成は採りません。
 
 - Entra ID のアカウント回復は、本人確認プロファイルごとに事業者を 1 つ割り当て、
   対象グループと優先順位で使うプロファイルを決めます。ランダムに振り分ける設定はありません。
 - 事業者ごとに Verified ID の発行元（DID）と項目が異なります。振り分けると、失敗時の調査・問い合わせ先・
   個人情報の預け先が 2 つになり、本人確認に失敗した人が通りやすい事業者を選び直せる余地も生じます。
-- 1Kosmos の Security Store プランは、Entra のアカウント回復だけが対象です。AU10TIX のプランは、
-  アカウント回復に加えて、Entra 標準の入社時の本人確認や Verified ID の再提示も対象にしています
-  （2026 年 9 月時点の掲載内容）。1 件あたりの料金に大きな差はありません。
 
-AU10TIX の Verified ID は、種類が `VerifiedIdentity`、発行元が `did:web:www.au10tix-vid.com` です。
-名・姓・氏名・生年月日・書類の種類と番号・有効期限・顔写真（Face Check 用）を含みます。
-MOUNTAIN から提示を要求する場合は、この発行元だけを信頼します。
-1Kosmos は本人確認プロファイルに使いません。AU10TIX の評価で問題がなければ、Security Store の契約を解約します。
+使う事業者は、Brew では `BREW_VID_ACCEPTED_ISSUER`（Verified ID の発行元 DID）で指定します。
+画面に表示する事業者名と Face Check に使う写真の項目は、この値から次のとおり決まります。
+事業者を変えるときは、この値の変更と API コンテナの再作成だけで済みます。
+
+| 事業者 | `BREW_VID_ACCEPTED_ISSUER` | 写真の項目 |
+|---|---|---|
+| 1Kosmos | `did:web:identity.1kosmos.net` | `photo` |
+| AU10TIX | `did:web:www.au10tix-vid.com` | `photo` |
+| IDEMIA | `did:web:entra-global-payasyougo.us.did.idemia.io` | `portrait` |
+
+どの事業者も、Verified ID の種類は `VerifiedIdentity` です（`BREW_VID_CREDENTIAL_TYPE`）。
+表にない発行元は「Verified ID」と表示し、写真の項目は `photo` とします。
+Entra のアカウント回復のプロファイルでも、同じ事業者を選んでください。
+
+2026 年 9 月の評価では、AU10TIX で日本の運転免許証とマイナンバーカードを読み取れなかったため、
+本番では 1Kosmos を使っています。事業者の評価では次の点に注意してください。
+
+- 海外の事業者は、日本国内の身分証の読み取りに対応していない場合があります。
+  パスポートは読み取れる可能性が高いものの、氏名がローマ字になるため、Entra の名・姓（漢字）と一致しません。
+- **マイナンバーカードの裏面（個人番号）は撮影しないでください。** 番号法により、法律で定められた目的以外で
+  個人番号を収集・保管することはできません。
+- 身分証の画像は海外で処理されます。個人情報保護法の越境移転の扱いとして、利用者への説明と同意を用意してください。
 
 Security Store で購入したプランは、アカウント回復などの Entra の標準機能で使うためのものです。
+プランは購入後、Azure ポータルのリソースで「今すぐアカウントを構成する」を選び、事業者のページで有効化します。
 MOUNTAIN の独自画面から KYC を開始するには、事業者との直接契約と API 連携が別途必要です。
 秘密情報はフロントエンド・ログ・リポジトリに含めません。
 
@@ -261,10 +278,10 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
 3. **プロファイルの作成**：Entra 管理センターの「Entra ID」→「アカウントの回復」→「プロファイル」→「追加」で作成します。
    - 回復モード：**評価（Evaluation）**
    - 対象：少人数の検証用グループ。TAP とパスキーの対象にも含めます。緊急用アカウントと高権限の管理者は除外します。
-   - 事業者：**AU10TIX**
+   - 事業者：`BREW_VID_ACCEPTED_ISSUER` と同じ事業者（現在は **1Kosmos**）
    - 照合の信頼度：**Relaxed**。同姓同名の利用者がいる場合は、カスタム認証拡張で社員番号などを追加で照合します。
 4. **評価モードでの確認**：検証用ユーザーが、サインイン画面の「その他のサインイン方法」→「アカウントを回復する」から、
-   AU10TIX の本人確認、Authenticator への Verified ID の保存、Face Check まで進められることを確認します。
+   事業者での本人確認、Authenticator への Verified ID の保存、Face Check まで進められることを確認します。
    評価モードでは TAP は発行されません。回復の選択肢は、過去にサインインしたことがあるアカウントにだけ表示されます。
 5. **本番モードへの切り替え**：プロファイルを編集して回復モードを本番（Production）にし、
    対象を Brew の復旧対象グループに広げます。
@@ -298,7 +315,7 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
 
 本人確認用アカウントにサインインできない場合や、端末を替えて Verified ID がない場合は、
 先にそのアカウントを Entra のアカウント回復（A 経路の手順）で回復します。
-このとき AU10TIX の Verified ID が Authenticator に保存され、手順 4 で提示できます。
+このとき事業者の Verified ID が Authenticator に保存され、手順 4 で提示できます。
 業務アカウントに登録済みの連絡先があれば、B 経路も引き続き選べます。
 
 設定値（すべて有効な値のときだけ C 経路を表示します。誤りがあっても B 経路は動作し、起動ログに項目名を出します）：
@@ -312,7 +329,7 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
 | `BREW_VID_AUTHORITY` | 検証者として使う組織の Verified ID の DID（例：`did:web:...`） |
 | `BREW_VID_CALLBACK_URL` | 結果を受け取る外部 URL。パスは `/api/brew/vid/callback` 固定 |
 | `BREW_VID_CALLBACK_KEY` | 結果通知に付ける秘密の値（32～128 文字の URL-safe な乱数）。サーバーで生成し、表示・記録しない |
-| `BREW_VID_ACCEPTED_ISSUER` / `BREW_VID_CREDENTIAL_TYPE` | 既定は AU10TIX の `did:web:www.au10tix-vid.com` / `VerifiedIdentity` |
+| `BREW_VID_ACCEPTED_ISSUER` / `BREW_VID_CREDENTIAL_TYPE` | 信頼する発行元の DID と種類。既定は AU10TIX の `did:web:www.au10tix-vid.com` / `VerifiedIdentity`。本番は 1Kosmos（上記の表）。画面の事業者名と写真の項目もこの値で決まる |
 | `BREW_VID_FACE_CHECK_THRESHOLD` | Face Check の一致度のしきい値（50～100、既定 70） |
 
 Entra とネットワークの準備：
@@ -340,13 +357,13 @@ Entra とネットワークの準備：
 7. **条件付きアクセス**：本人確認用アカウントの SG に、MOUNTAIN のアプリへのサインイン時のパスキーと、
    サインインの頻度「毎回」を要求します。
 
-費用は、Face Check が 1 回ごと、AU10TIX の本人確認が回復のたびにかかります。
-Verified ID の提示そのものが AU10TIX 側の課金対象になるかは、契約条件を確認してください。
+費用は、Face Check が 1 回ごと、事業者の本人確認が回復のたびにかかります。
+Verified ID の提示そのものが事業者側の課金対象になるかは、契約条件を確認してください。
 
 **今後の初回登録（未実装）**
 
 初回登録は、作成済み Entra アカウントに対する管理者発行の招待を入口にする計画です。
-「AU10TIX で KYC → Verified ID を Authenticator に保存 → 提示と Face Check →
+「本人確認事業者で KYC → Verified ID を Authenticator に保存 → 提示と Face Check →
 MOUNTAIN 内のビデオ本人確認 → 管理者承認 → 一回限りの TAP → 初回サインイン・認証方法登録」とします。
 ビデオ本人確認は、管理者と申請者が参加し、申請者の映像が有効な状態で **連続60秒以上**が必要です。
 待機時間は含めず、切断・退室・映像停止で0秒に戻します。60秒経過だけでは自動承認せず、
@@ -355,10 +372,10 @@ MOUNTAIN 内のビデオ本人確認 → 管理者承認 → 一回限りの TAP
 これらの招待・通話・承認処理はこの版にはなく、現在のポータルの Entra サインイン要件も緩和しません。
 
 Entra のアカウント回復は、サインインしたことがあるアカウントが対象のため、初回登録には使えません。
-MOUNTAIN から AU10TIX の本人確認を開始する方法・利用権・料金と、証明書の有効期限・失効・
-アカウントとの紐づけの仕様は、AU10TIX との直接契約の要否を含めて別途確認します。
+MOUNTAIN から事業者の本人確認を開始する方法・利用権・料金と、証明書の有効期限・失効・
+アカウントとの紐づけの仕様は、事業者との直接契約の要否を含めて別途確認します。
 A 経路は上記の Entra のアカウント回復で提供し、MOUNTAIN からプロファイルや TAP を操作する機能はありません。
-C 経路は MOUNTAIN が Verified ID の検証者として提示を求めるだけで、AU10TIX の本人確認は開始しません。
+C 経路は MOUNTAIN が Verified ID の検証者として提示を求めるだけで、事業者の本人確認は開始しません。
 既存 B 経路の「電話 **または** メールの OTP → 人手承認 → TAP」と UPN メール除外は維持します。
 
 **電話の確認コード送信が 502 になる場合**

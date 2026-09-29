@@ -204,6 +204,8 @@ class Gateway:
 
     def create_presentation(self, state: str) -> dict:
         """Request the accepted identity credential with Face Check; results arrive by callback."""
+        from .security import idv_partner
+
         cfg = self.cfg
         payload = {
             "authority": cfg.brew_vid_authority,
@@ -218,7 +220,7 @@ class Gateway:
                 "acceptedIssuers": [cfg.brew_vid_accepted_issuer],
                 "configuration": {"validation": {
                     "allowRevoked": False, "validateLinkedDomain": True,
-                    "faceCheck": {"sourcePhotoClaimName": "photo",
+                    "faceCheck": {"sourcePhotoClaimName": idv_partner(cfg)[1],
                                   "matchConfidenceThreshold": cfg.brew_vid_face_check_threshold},
                 }},
             }],

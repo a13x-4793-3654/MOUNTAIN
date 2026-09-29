@@ -375,12 +375,13 @@ function LinkedVerification({ linked, busy, now, hasContacts, onSignIn }: {
   const deepLink = linked.url?.startsWith("openid-vc://") ? linked.url : undefined;
   const qrExpired = !!linked.expires_at && now >= Date.parse(linked.expires_at);
   const canStart = ["available", "failed", "expired"].includes(linked.status) && linked.attempts_left > 0;
+  const provider = linked.provider?.trim() || "本人確認事業者";
   return (
     <section className={s.form} aria-labelledby="brew-linked-heading">
       <h2 id="brew-linked-heading" className={s.heading}>本人確認用アカウントで確認</h2>
       <p className={s.sub}>
         このアカウントに紐づく本人確認用アカウントでサインインし、Microsoft Authenticator の
-        Verified ID（AU10TIX）と Face Check で本人確認します。確認できると、担当者の承認を待たずに TAP を発行します。
+        Verified ID（{provider}）と Face Check で本人確認します。確認できると、担当者の承認を待たずに TAP を発行します。
       </p>
       {canStart && (
         <>
@@ -405,7 +406,7 @@ function LinkedVerification({ linked, busy, now, hasContacts, onSignIn }: {
         <>
           <p className={s.sub}>
             スマートフォンの Microsoft Authenticator で QR コードを読み取り、
-            AU10TIX の Verified ID を提示して Face Check を行ってください。
+            {provider} の Verified ID を提示して Face Check を行ってください。
           </p>
           <img className={s.qr} src={qr} alt="Verified ID を提示するための QR コード" />
           {deepLink && <a href={deepLink}>このスマートフォンの Authenticator で開く</a>}

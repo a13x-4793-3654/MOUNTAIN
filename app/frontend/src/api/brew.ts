@@ -13,6 +13,7 @@ export interface BrewContact {
 export interface BrewLinked {
   status: "available" | "presenting" | "retrieved" | "failed" | "expired" | "exhausted";
   attempts_left: number;
+  provider?: string;
   qr_code?: string;
   url?: string;
   expires_at?: string;
@@ -48,7 +49,8 @@ export interface BrewApproval {
 
 export interface BrewEnrollment {
   stage: "preparation";
-  provider: "AU10TIX";
+  // Display name of the identity verification partner configured on the server.
+  provider: string;
   account: { oid: string; upn: string; name: string };
   credential_status: "unknown";
   capabilities: { kyc_start: false; face_check: false; automatic_tap: false };

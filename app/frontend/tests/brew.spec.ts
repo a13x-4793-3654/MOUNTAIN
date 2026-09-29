@@ -344,10 +344,12 @@ test("route C signs in the linked identity account once and issues a TAP after t
     calls.push({ path, headers: request.headers(), body: request.method() === "POST" ? request.postDataJSON() : undefined });
     if (path === "/api/config") return route.fulfill({ json: linkedConfig });
     if (!path.startsWith("/api/brew/")) return route.fulfill({ status: 503, json: { detail: "MOUNTAIN unavailable" } });
-    if (path.endsWith("/start")) session = { stage: "contact", contacts, linked: { status: "available", attempts_left: 3 } };
+    if (path.endsWith("/start")) session = {
+      stage: "contact", contacts, linked: { status: "available", attempts_left: 3, provider: "1Kosmos" },
+    };
     if (path.endsWith("/linked")) session = {
       stage: "contact", contacts, linked: {
-        status: "presenting", attempts_left: 2, expires_at: expires(),
+        status: "presenting", attempts_left: 2, provider: "1Kosmos", expires_at: expires(),
         qr_code: "data:image/png;base64,iVBORw0KGgo=", url: "openid-vc://?request_uri=https://verifiedid.example.test/r",
       },
     };
@@ -358,6 +360,7 @@ test("route C signs in the linked identity account once and issues a TAP after t
   await page.getByRole("textbox", { name: "姓", exact: true }).fill("山田");
   await page.getByRole("button", { name: "登録済みの連絡先を確認" }).click();
   await expect(page.getByRole("heading", { name: "本人確認用アカウントで確認" })).toBeVisible();
+  await expect(page.getByText("Verified ID（1Kosmos）と Face Check", { exact: false })).toBeVisible();
   await expect(page.getByRole("heading", { name: "確認コードの送信先" })).toBeVisible();
   expect(calls.every((call) => !call.headers.authorization)).toBeTruthy();
   await page.evaluate(async () => {
@@ -376,6 +379,7 @@ test("route C signs in the linked identity account once and issues a TAP after t
   });
   await page.getByRole("button", { name: "本人確認用アカウントでサインイン", exact: true }).click();
   await expect(page.getByRole("img", { name: "Verified ID を提示するための QR コード" })).toBeVisible();
+  await expect(page.getByText("1Kosmos の Verified ID を提示して", { exact: false })).toBeVisible();
   await expect(page.getByRole("link", { name: "このスマートフォンの Authenticator で開く" }))
     .toHaveAttribute("href", /^openid-vc:\/\//);
   const linked = calls.filter((call) => call.path === "/api/brew/linked");

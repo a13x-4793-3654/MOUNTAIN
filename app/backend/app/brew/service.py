@@ -13,7 +13,7 @@ from sqlalchemy import and_, case, delete, insert, or_, select, update
 
 from .gateway import Gateway, ProviderError
 from .schema import advisory_lock, audit, rates, workflows
-from .security import Secrets, linked_configuration_errors, normalize_upn, session_hash
+from .security import Secrets, idv_partner, linked_configuration_errors, normalize_upn, session_hash
 
 logger = logging.getLogger("mountain.brew")
 OTP_TTL = timedelta(minutes=10)
@@ -33,7 +33,7 @@ LINKED_LABEL = "本人確認用アカウント（Verified ID・Face Check）"
 LINKED_APPROVER = "自動発行（本人確認用アカウント）"
 LINKED_REASON = "本人確認用アカウントのサインインと Verified ID・Face Check による本人確認"
 LINKED_MISMATCH = "本人確認用アカウントを確認できません。このアカウントに紐づく本人確認用アカウントでサインインしてください。"
-LINKED_REJECTED = ("Verified ID の確認に失敗しました。本人確認用アカウントの本人の AU10TIX の Verified ID で、"
+LINKED_REJECTED = ("Verified ID の確認に失敗しました。本人確認用アカウントの本人の {provider} の Verified ID で、"
                    "もう一度お試しください。")
 # Durable one-hour windows, starting with the first attempt; not process-local.
 IP_LIMITS = {"start": 20, "send": 10, "verify": 30, "reset": 30, "linked": 10}
@@ -306,7 +306,8 @@ class BrewService:
         status = row["linked_status"]
         if status in {"available", "failed", "expired"} and attempts >= MAX_PRESENTATIONS:
             status = "exhausted"
-        result = {"status": status, "attempts_left": max(0, MAX_PRESENTATIONS - attempts)}
+        result = {"status": status, "attempts_left": max(0, MAX_PRESENTATIONS - attempts),
+                  "provider": idv_partner(self.cfg)[0]}
         if status in LINKED_ACTIVE and row["presentation_enc"]:
             presentation = self.secrets.decrypt(row["presentation_enc"])
             result.update({key: presentation[key] for key in ("url", "qr_code") if presentation.get(key)})
@@ -772,7 +773,7 @@ class BrewService:
             if failure:
                 logger.warning("Brew presentation not accepted workflow=%s check=%s", row["id"], failure)
                 self._change(cn, row, linked_status="failed", presentation_state=None, presentation_enc=None,
-                             reason=LINKED_REJECTED)
+                             reason=LINKED_REJECTED.format(provider=idv_partner(self.cfg)[0]))
                 self._audit(cn, row, "presentation_rejected")
                 return None
             names = profile.get("linked_names") or {}

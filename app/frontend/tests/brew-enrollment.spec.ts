@@ -118,15 +118,14 @@ test("eligible self account is read-only with unknown credential status, unconfi
   await expect(page.getByText("準備のみ・要サインイン", { exact: true })).toBeVisible();
   await expect(page.getByText("不明・確認不可", { exact: true })).toBeVisible();
   await expect(page.getByText("未確認", { exact: true })).toHaveCount(3);
-  await expect(page.getByRole("region", { name: "証明書（Verified ID）の状態" })).toContainText("AU10TIX");
-  await expect(page.getByText("本人確認の提供元は AU10TIX に統一しており", { exact: false })).toBeVisible();
+  await expect(page.getByRole("region", { name: "証明書（Verified ID）の状態" })).toContainText("本人確認事業者：AU10TIX");
+  await expect(page.getByText("本人確認の提供元は 1 社に統一しており", { exact: false })).toBeVisible();
   await expect(page.getByRole("region", { name: "利用開始前に確認が必要な事項" }))
     .toContainText("サブスクリプションが未有効化という意味ではありません");
   await expect(page.getByRole("listitem").filter({ hasText: "将来の初回承認（未提供）" }))
     .toContainText("連続60秒以上");
   await expect(page.getByRole("listitem").filter({ hasText: "将来のルート A（未提供）" }))
-    .toContainText("Microsoft Entra のアカウント回復");
-  await expect(page.getByText("1Kosmos", { exact: false })).toHaveCount(0);
+    .toContainText("Microsoft Entra のアカウント回復で、AU10TIX の本人確認");
   await expect(page.getByText("未登録", { exact: false })).toHaveCount(0);
   await expect(page.getByRole("textbox")).toHaveCount(0);
   await expect(page.locator('input[type="file"]')).toHaveCount(0);
@@ -188,18 +187,20 @@ test("network and invalid preparation responses fail closed and can be retried",
   await expect(page.getByRole("heading", { name: "ご自身のアカウント" })).toBeVisible();
 });
 
-test("stale 1Kosmos responses are rejected because the provider is unified on AU10TIX", async ({ page }) => {
+test("the identity verification partner shown comes from the server, and a missing name is rejected", async ({ page }) => {
   const api = await mockEnrollment(page);
-  api.set({ ...preparation, provider: "1Kosmos" });
+  api.set({ ...preparation, provider: " " });
   await signIn(page);
   await expect(page.getByRole("alert")).toContainText("準備情報の形式を確認できませんでした。");
   await expect(page.getByRole("heading", { name: "ご自身のアカウント" })).toHaveCount(0);
   for (const operation of operations) {
     await expect(page.getByRole("button", { name: operation, exact: true })).toHaveCount(0);
   }
-  api.set(preparation);
+  api.set({ ...preparation, provider: "1Kosmos" });
   await page.getByRole("button", { name: "再試行", exact: true }).click();
-  await expect(page.getByRole("region", { name: "証明書（Verified ID）の状態" })).toContainText("AU10TIX");
+  await expect(page.getByRole("region", { name: "証明書（Verified ID）の状態" })).toContainText("本人確認事業者：1Kosmos");
+  await expect(page.getByRole("listitem").filter({ hasText: "将来の初回登録（未提供）" })).toContainText("1Kosmos で本人確認");
+  await expect(page.getByText("AU10TIX", { exact: false })).toHaveCount(0);
   expect(api.calls.every((call) => call.method === "GET")).toBeTruthy();
   expect(api.external).toEqual([]);
 });
