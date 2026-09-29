@@ -285,6 +285,10 @@ A 経路の「KYC → Verified ID → Face Check → TAP」は、MOUNTAIN では
    評価モードでは TAP は発行されません。回復の選択肢は、過去にサインインしたことがあるアカウントにだけ表示されます。
 5. **本番モードへの切り替え**：プロファイルを編集して回復モードを本番（Production）にし、
    対象を Brew の復旧対象グループに広げます。
+   本番モードでは、本人確認と Face Check だけで対象アカウントに TAP が発行されます。
+   全体管理者などの高権限アカウントは「除外」タブのグループ（例 `SG_BREW_RECOVERY_EXCLUDED`）に入れて対象から外し、
+   緊急用アカウントなど人の確認を挟む手段で復旧します（Microsoft の推奨）。除外はすべてのプロファイルに適用されます。
+   除外したアカウントも、取得済みの Verified ID は C 経路で引き続き使えます。
 6. **条件付きアクセス**：回復中にも適用されます。レポート専用のポリシーは、サインインログで影響を確認してから有効にします。
 
 参照: [アカウント回復の概要](https://learn.microsoft.com/entra/identity/authentication/concept-account-recovery-overview)、
