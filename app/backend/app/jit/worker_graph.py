@@ -153,7 +153,7 @@ def _next_link(url) -> str | None:
         return None
     parsed = urlsplit(url) if isinstance(url, str) else None
     if (parsed is None or parsed.scheme != "https" or parsed.netloc != "graph.microsoft.com"
-            or not parsed.path.startswith("/v1.0/") or parsed.fragment or len(url) > 16384):
+            or not parsed.path.startswith(("/v1.0/", "/beta/")) or parsed.fragment or len(url) > 16384):
         raise WorkerError("graph_next_link_invalid")
     return url
 
@@ -234,13 +234,19 @@ class WorkerGraph:
         return found
 
     def role_definitions(self) -> list[dict]:
-        base = "/roleManagement/directory/roleDefinitions?$select=id,displayName,description,isBuiltIn"
+        roles = self._pages("/roleManagement/directory/roleDefinitions?$select=id,displayName,description,isBuiltIn",
+                            "roles")
+        # v1.0 has no isPrivileged; the flag only drives UI hints, so beta failures are ignored.
         try:
-            return self._pages(base + ",isPrivileged", "roles")
-        except WorkerError as error:
-            if error.code != "roles_rejected":
-                raise
-            return self._pages(base, "roles")
+            flags = {str(r.get("id")).lower(): r.get("isPrivileged") for r in self._pages(
+                GRAPH + "/beta/roleManagement/directory/roleDefinitions?$select=id,isPrivileged", "roles_beta")}
+        except WorkerError:
+            flags = {}
+        for role in roles:
+            flag = flags.get(str(role.get("id")).lower())
+            if isinstance(flag, bool):
+                role["isPrivileged"] = flag
+        return roles
 
     def principal_assignments(self, principal_id: str) -> list[dict]:
         return self._pages("/roleManagement/directory/roleAssignments?$filter="

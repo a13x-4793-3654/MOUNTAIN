@@ -1,7 +1,8 @@
 """Run: python -m pytest tests/test_jit.py -q
 
 All Microsoft interactions are faked. Tokens are signed with a throwaway RSA key and
-verified by the real TokenVerifier against a fake JWKS.
+verified by the real TokenVerifier against a fake JWKS. Optional JIT_TEST_DATABASE_URL
+runs the same tests against a disposable PostgreSQL database in a unique schema.
 """
 from __future__ import annotations
 
@@ -17,8 +18,10 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select, update
+from sqlalchemy import create_engine, func, select, text, update
 from sqlalchemy.pool import StaticPool
+
+PG_URL = os.environ.get("JIT_TEST_DATABASE_URL")
 
 from app.config import Settings
 from app.jit import routes as jit_routes
@@ -222,8 +225,15 @@ def definition_body(**changes):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.engine = create_engine("sqlite+pysqlite:///:memory:", poolclass=StaticPool,
-                                    connect_args={"check_same_thread": False})
+        if PG_URL:
+            self.schema = "jit_test_" + uuid4().hex[:12]
+            self._base = create_engine(PG_URL, pool_pre_ping=True)
+            with self._base.begin() as cn:
+                cn.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+            self.engine = self._base.execution_options(schema_translate_map={None: self.schema})
+        else:
+            self.engine = create_engine("sqlite+pysqlite:///:memory:", poolclass=StaticPool,
+                                        connect_args={"check_same_thread": False})
         ensure_jit_schema(self.engine)
         self.clock = Clock()
         self.memberships = {
@@ -242,6 +252,12 @@ class Base(unittest.TestCase):
                                     TokenVerifier(TENANT, API, API, "c1", fetch=lambda: JWKS, clock=self.clock),
                                     b"k" * 32, clock=self.clock)
         self.worker.check_policy()
+
+    def tearDown(self):
+        if PG_URL:
+            with self._base.begin() as cn:
+                cn.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+            self._base.dispose()
 
     def actor(self, oid):
         return JitService.actor(claims_of(token(oid, self.clock)))
@@ -963,6 +979,100 @@ class RouteTests(Base):
         self.assertEqual(self.client.get("/api/health/jit").status_code, 200)
         items = self.client.get("/api/jit/admin/requests", headers=self.auth(ADMIN, acrs=())).json()["items"]
         self.assertEqual(items[0]["assignments"][0]["status"], "active")
+
+
+class _Tokens:
+    def token(self):
+        return "graph-test-token"
+
+    def invalidate(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class WorkerGraphTests(unittest.TestCase):
+    def graph(self, handler):
+        import httpx
+        from app.jit.worker_graph import WorkerGraph
+        self.requests = []
+
+        def record(request):
+            self.requests.append(request)
+            return handler(request)
+
+        return WorkerGraph(_Tokens(), client=httpx.Client(transport=httpx.MockTransport(record)))
+
+    def test_role_definitions_merge_beta_flags_and_tolerate_beta_failure(self):
+        import httpx
+
+        def handler(request):
+            if request.url.path.startswith("/beta/"):
+                return httpx.Response(200, json={"value": [{"id": GA, "isPrivileged": True}]})
+            return httpx.Response(200, json={"value": [{"id": GA, "displayName": "Global Administrator"},
+                                                       {"id": GLOBAL_READER, "displayName": "Global Reader"}]})
+
+        roles = {r["id"]: r for r in self.graph(handler).role_definitions()}
+        self.assertTrue(roles[GA]["isPrivileged"])
+        self.assertNotIn("isPrivileged", roles[GLOBAL_READER])
+        self.assertTrue(all("isPrivileged" not in str(r.url) or r.url.path.startswith("/beta/")
+                            for r in self.requests))
+
+        def failing_beta(request):
+            if request.url.path.startswith("/beta/"):
+                return httpx.Response(403, json={})
+            return httpx.Response(200, json={"value": [{"id": GA, "displayName": "Global Administrator"}]})
+
+        self.assertEqual(len(self.graph(failing_beta).role_definitions()), 1)
+
+    def test_assignment_create_and_delete_outcomes(self):
+        import httpx
+        outcomes = {
+            "created": httpx.Response(201, json={"id": "ra-1"}),
+            "conflict": httpx.Response(400, text='{"error":{"message":"A conflicting object with one or more of '
+                                                  'the specified property values is present in the directory."}}'),
+            "denied": httpx.Response(403, json={}),
+            "busy": httpx.Response(503, json={}),
+        }
+        for name, response in outcomes.items():
+            graph = self.graph(lambda request, r=response: r)
+            if name == "created":
+                self.assertEqual(graph.create_assignment(REQUESTER, PP_ADMIN), "ra-1")
+                body = json.loads(self.requests[0].content)
+                self.assertEqual(body["directoryScopeId"], "/")
+                continue
+            with self.assertRaises(WorkerError) as caught:
+                graph.create_assignment(REQUESTER, PP_ADMIN)
+            expected = {"conflict": ("assignment_conflict", True), "denied": ("assignment_create_rejected", True),
+                        "busy": ("assignment_create_throttled", False)}[name]
+            self.assertEqual((caught.exception.code, caught.exception.permanent), expected)
+        for status, result in ((204, True), (404, False)):
+            self.assertEqual(self.graph(lambda request, s=status: httpx.Response(s)).delete_assignment("ra-1"), result)
+        with self.assertRaises(WorkerError):
+            self.graph(lambda request: httpx.Response(500)).delete_assignment("ra-1")
+
+    def test_paging_rejects_foreign_links_and_filters_are_encoded(self):
+        import httpx
+
+        def handler(request):
+            return httpx.Response(200, json={"value": [], "@odata.nextLink": "https://evil.example.test/v1.0/x"})
+
+        with self.assertRaises(WorkerError) as caught:
+            self.graph(handler).principal_assignments(REQUESTER)
+        self.assertEqual(caught.exception.code, "graph_next_link_invalid")
+        self.assertIn("principalId%20eq%20%27" + REQUESTER, str(self.requests[0].url))
+
+    def test_membership_checks_are_chunked(self):
+        import httpx
+        groups = [str(uuid4()) for _ in range(25)]
+
+        def handler(request):
+            sent = json.loads(request.content)["groupIds"]
+            return httpx.Response(200, json={"value": [g for g in sent if g == groups[21]]})
+
+        self.assertEqual(self.graph(handler).member_of(REQUESTER, groups), {groups[21]})
+        self.assertEqual([len(json.loads(r.content)["groupIds"]) for r in self.requests], [20, 5])
 
 
 class SettingsTests(unittest.TestCase):
