@@ -5,7 +5,7 @@ import { useMsal } from "@azure/msal-react";
 import Logo from "./Logo";
 import SoftphoneHost from "./SoftphoneHost";
 import { useAuth } from "../auth/AuthContext";
-import { getRuntimeConfig, isBrewEnrollmentEnabled } from "../auth/runtimeConfig";
+import { getRuntimeConfig, isBrewEnrollmentEnabled, isJitEnabled } from "../auth/runtimeConfig";
 import {
   Home20Regular,
   DocumentBulletList20Regular,
@@ -21,6 +21,7 @@ import {
   Notepad20Regular,
   Settings20Regular,
   Print20Regular,
+  ShieldKeyhole20Regular,
 } from "@fluentui/react-icons";
 
 const useStyles = makeStyles({
@@ -105,6 +106,7 @@ interface NavDef {
   to?: string;
   perm?: string; // この画面を表示するのに必要な画面アクセス権
   adminOnly?: boolean; // 管理者のみ表示
+  jitOnly?: boolean; // JIT が有効なときだけ表示（申請可否はページ側で判定）
 }
 
 const NAV: NavDef[] = [
@@ -123,6 +125,7 @@ const NAV: NavDef[] = [
   { key: "docgen", label: "作成履歴", icon: <DocumentBulletList20Regular />, to: "/doc-generated", perm: "screen.documents" },
   { key: "household", label: "家計簿", icon: <Notepad20Regular />, to: "/household", perm: "screen.household" },
   { key: "admin", label: "管理", icon: <Settings20Regular />, to: "/admin", adminOnly: true },
+  { key: "jit", label: "特権ロール (JIT)", icon: <ShieldKeyhole20Regular />, to: "/jit", jitOnly: true },
 ];
 
 export default function Layout({ children }: { children: ReactNode }) {
@@ -133,6 +136,7 @@ export default function Layout({ children }: { children: ReactNode }) {
 
   // 画面アクセス権のあるメニューだけを表示（管理者はすべて表示）
   const items = NAV.filter((n) => {
+    if (n.jitOnly) return me?.status === 0 && isJitEnabled();
     if (n.adminOnly) return !!me?.is_admin;
     if (!n.perm) return true;
     return can(n.perm);

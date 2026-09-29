@@ -14,6 +14,7 @@ MOUNTAIN 配下の各コンポーネントで使用する設定値を一覧化�
   - [認証（Entra ID）](#認証entra-id)
   - [Brew（サインイン復旧サポート）](#brewサインイン復旧サポート)
   - [緊急アカウント監視](#緊急アカウント監視)
+  - [JIT（特権ロールの一時付与）](#jit特権ロールの一時付与)
   - [SIP / WebRTC ソフトフォン](#sip--webrtc-ソフトフォン)
   - [capis 連携（FreePBX 自作 API）](#capis-連携freepbx-自作-api)
   - [CTI ドライバ](#cti-ドライバ)
@@ -577,6 +578,140 @@ Power Automateフロー、Azure Monitorの課金リソースはこの構成で�
 参考：[signIns v1.0](https://learn.microsoft.com/graph/api/signin-list?view=graph-rest-1.0)、
 [Exchange Application RBAC](https://learn.microsoft.com/exchange/permissions-exo/application-rbac)、
 [Teamsチャネルへのメール](https://support.microsoft.com/en-us/teams/teams-channels/send-an-email-to-a-channel-in-microsoft-teams)。
+
+### JIT（特権ロールの一時付与）
+
+**既定は無効です。** グローバル管理者や Power Platform 管理者などの Entra ディレクトリロールを、
+管理者があらかじめ作成した「定義」に沿って申請・承認し、指定した時間だけ付与します
+（Entra ID P2 / ID Governance の PIM に相当する機能を MOUNTAIN で提供するものです）。
+画面はメニューの「特権ロール (JIT)」です。
+
+#### 構成と安全策
+
+| 構成要素 | 役割 |
+| --- | --- |
+| API（`app/jit/`） | 定義・申請・承認・監査の記録と画面。**ロールを変更できる資格情報は持たない** |
+| jit-worker（`python -m app.jit.worker`） | 証明書認証の専用アプリでロールの付与・削除・照合を行う唯一の構成要素。公開ポートなし |
+| 条件付きアクセス | 認証コンテキストでパスキー（フィッシング耐性のある認証）の再認証を毎回要求 |
+
+1. **パスキー再認証**：申請・承認・定義の保存では、ブラウザーが認証コンテキスト（`JIT_AUTH_CONTEXT`）付きの
+   トークンを取得し直します。API はトークンの `acrs` と発行からの経過時間（`JIT_STEP_UP_MAX_AGE_SECONDS`）を確認します。
+2. **ワーカーによる独立した再検証**：API は再認証トークンを証跡として記録し、ワーカーが Entra の公開鍵で
+   署名・テナント・クライアント・`acrs`・利用者・内容のハッシュ・一度きりの利用（`uti`）を検証します。
+   定義は JIT 管理者グループのメンバーが保存したことを確認したうえで、**ワーカーだけが持つ鍵**で署名します。
+   API や DB が不正に書き換えられても、署名のない定義・再認証のない申請や承認は付与されません。
+   再認証ポリシーを確認できる前に取得された再認証は受け付けません。
+   また、申請者・承認者・定義の作成者が直近 `JIT_RECENT_AUTH_HOURS`（既定 24 時間）以内にパスキー・
+   Windows Hello for Business・証明書・一時アクセス パス (TAP) を追加していた場合は拒否し、警告します
+   （同じ API 内にある Brew の TAP 発行資格情報を悪用し、本人になりすましてパスキーを登録する攻撃への対策）。
+3. **対象と除外**：定義ごとの対象グループ（申請できる人）・承認者グループ・除外グループに加え、
+   共通の除外グループ（`JIT_EXCLUDED_GROUP_ID`）と緊急用アカウント（`JIT_PROTECTED_USER_IDS`）を常に除外します。
+   付与先は有効なメンバーユーザーだけで、スコープはテナント全体（`/`）に限ります。
+4. **承認**：承認者グループのメンバーが承認します。自己承認は定義ごとに許可できます（少人数運用向け）。
+   承認期限（`JIT_APPROVAL_TIMEOUT_MINUTES`）を過ぎた申請は無効になり、理由（10 文字以上）は必須です。
+5. **時間**：定義ごとの既定・最大時間（上限 `JIT_MAX_MINUTES`、既定 8 時間）。付与した時点から数えます。
+6. **重複防止**：同じ定義や重複するロールの申請は同時に 1 件だけです。常設の割り当てが既にある場合は
+   付与を失敗扱いにし、既存の割り当てには触れません。
+7. **削除**：期限・早期終了・JIT 管理者による取り消しで、**ワーカーが作成を記録した割り当てだけ**を削除します。
+   削除に失敗すると再試行し、5 分を超えると警告します。定義で指定した場合は終了時にサインインセッションも失効させます。
+8. **照合**：5 分ごとに、JIT 以外での削除と、監視対象ロール（グローバル管理者・特権ロール管理者・定義内のロール）への
+   JIT 以外の割り当てを確認して警告します。各ロールの最初の確認時点の割り当ては「常設」として記録し、
+   以降に増えたものを「新規」として警告します。Entra の割り当て ID はロールと利用者の組み合わせで決まるため、
+   JIT で削除した後に同じ割り当てが再び現れた場合も（削除の失敗か JIT 以外の再割り当てかを区別できないため）
+   自動では削除せず、警告だけを出します。
+9. **監査と通知**：監査ログは直前の記録のハッシュを含む連鎖で保存し、画面で改ざんの有無を確認できます。
+   申請・承認・付与・終了・警告は管理者宛てメールと Teams チャネルのメールアドレス、申請者本人へ通知します。
+
+**制約**：ロール削除前に発行済みのトークンは、サービスによっては最大 1 時間程度有効なことがあります。
+付与・削除の反映に数分かかることがあります。ワーカー停止中は付与も期限切れの削除も行われないため、
+`GET /api/health/jit`（ワーカーが応答していれば 200、そうでなければ 503、無効時は 404）を外部から監視してください。
+ワーカーは再認証の条件付きアクセスを 5 分ごとに確認し、要件を満たさない間は新しい付与を停止します（削除は継続）。
+
+**残るリスク**：同じ API プロセスには Brew 用の資格情報（TAP 発行・認証方法の変更が可能）があります。
+API が乗っ取られると、この資格情報で任意の利用者に TAP を発行してなりすますことができ、これは JIT に限らず
+常設の管理者にも及ぶ既存のリスクです。JIT は直近の認証方法の追加を検出して拒否しますが、完全には防げません。
+JIT の管理者・対象者・承認者と緊急用アカウントを**管理制限付き管理単位（Restricted Management AU）**に入れると、
+テナント全体のアプリケーション権限ではそれらの利用者の認証方法・パスワードを変更できなくなります
+（その利用者は Brew での復旧も使えなくなります。管理者をアカウント復旧の対象外にする Microsoft の推奨と同じ扱いです）。
+
+#### Entra 側の準備
+
+1. **認証コンテキスト**：Entra 管理センター →［保護］→［条件付きアクセス］→［認証コンテキスト］で新規作成します
+   （例：名前「MOUNTAIN JIT 再認証」、ID `c1`、［アプリに公開する］をオン）。ID を `JIT_AUTH_CONTEXT` に設定します。
+2. **条件付きアクセス ポリシー**（有効にする）：
+   - ユーザー：すべてのユーザー。除外は緊急用アカウント（`JIT_PROTECTED_USER_IDS` に含めたもの）だけ
+   - ターゲット リソース：認証コンテキスト（手順 1 の ID）
+   - 許可：認証強度「フィッシングに強い MFA」（または FIDO2 / Windows Hello for Business / 多要素の証明書だけの
+     カスタム強度）。ほかの許可コントロールと「いずれか」で組み合わせない
+   - セッション：サインインの頻度「毎回」
+   - 条件（プラットフォーム・場所・リスクなど）は指定しない
+
+   ワーカーはこの条件を満たすポリシーが 1 件以上あることを確認します。ワーカーが確認を終えるまで
+   （初回起動後 1 回目の処理まで）、定義の保存・申請・承認はできません。
+3. **グループ**：JIT 管理者グループ（`JIT_ADMIN_GROUP_ID`）、定義で使う対象・承認者グループ、共通の除外グループ。
+4. **ワーカー用アプリ**：シングルテナントの専用アプリ（SPA/API アプリとは別）を作成し、所有者を設定しません。
+   本番ホストで生成した RSA 3072 ビット以上の鍵の証明書（キー使用法 `digitalSignature`、CA でないもの）だけを登録し、
+   アプリケーション権限 `RoleManagement.ReadWrite.Directory`、`User.Read.All`、`GroupMember.Read.All`、
+   `Policy.Read.All`、`UserAuthenticationMethod.Read.All` に管理者の同意を付与します。この資格情報はグローバル管理者を付与できる強い権限のため、
+   秘密鍵をホスト外へ持ち出さず、ワーカー以外にマウントしないでください。
+5. **API 側の資格情報**（`JIT_GRAPH_*`、未設定時は `BREW_GRAPH_*`）：グループ所属の確認に
+   `GroupMember.Read.All`・`User.Read.All`、セッション失効を使う定義には `User.RevokeSessions.All`、
+   通知には送信元メールボックスに限定した `Mail.Send`（Exchange Application RBAC）が必要です。
+
+#### 設定値
+
+| 環境変数 | 既定値 | 内容 |
+| --- | --- | --- |
+| `JIT_ENABLED` | `False` | API 側の有効化。`AUTH_MODE=entra` と以下の必須設定が必要 |
+| `JIT_AUTH_CONTEXT` | `c1` | 再認証を要求する認証コンテキスト ID |
+| `JIT_ADMIN_GROUP_ID` | 空（必須） | 定義の管理・監視・強制取り消しができるグループ |
+| `JIT_EXCLUDED_GROUP_ID` | 空 | 常に申請できないグループ |
+| `JIT_PROTECTED_USER_IDS` | 空 | 緊急用アカウントのオブジェクト ID（カンマ区切り） |
+| `JIT_MAX_MINUTES` | `480` | 定義で指定できる最大時間の上限（15〜1440） |
+| `JIT_APPROVAL_TIMEOUT_MINUTES` | `60` | 承認期限 |
+| `JIT_STEP_UP_MAX_AGE_SECONDS` | `600` | 再認証から操作までの許容時間 |
+| `JIT_RECENT_AUTH_HOURS` | `24` | この時間内にパスキー等や TAP を追加した利用者の再認証を拒否（0 で無効。推奨しない） |
+| `JIT_GRAPH_CLIENT_ID` / `JIT_GRAPH_CLIENT_SECRET` | 空 | API 側の読み取り・通知用資格情報（空なら `BREW_GRAPH_*`） |
+| `JIT_MAIL_FROM` | 空 | 送信元（空なら `BREW_MAIL_FROM`） |
+| `JIT_NOTIFY_EMAIL_TO` / `JIT_NOTIFY_TEAMS_EMAIL_TO` | 空 | 管理者宛て・Teams チャネルのメールアドレス（カンマ区切り） |
+| `JIT_WORKER_ENABLED` | `False` | ワーカーの有効化（無効時は何もせず待機） |
+| `JIT_WORKER_ENVIRONMENT` | `disabled` | 稼働時は `production` |
+| `JIT_WORKER_DATABASE_URL` | 空 | JIT テーブル専用の PostgreSQL ログイン |
+| `JIT_WORKER_CLIENT_ID` | 空 | ワーカー用アプリのクライアント ID |
+| `JIT_WORKER_HOST_CREDENTIALS_DIR` | `/etc/mountain-jit-worker/credentials` | 証明書・秘密鍵・署名鍵のホスト上のディレクトリ |
+| `JIT_WORKER_UID` / `JIT_WORKER_GID` | `65531` | ワーカーの実行 UID/GID（この用途専用） |
+| `JIT_WORKER_IMAGE` | `mountain-jit-worker:local` | ワーカーのイメージ名 |
+
+テナント ID・API/SPA のクライアント ID・認証コンテキスト・グループ・時間の設定は、Compose が API と同じ値をワーカーへ渡します。
+`MOCK_RESET_ENABLED=True` の環境（DF）では、毎日の初期化で JIT の記録が消えるため JIT は有効になりません。
+
+#### 展開と停止
+
+1. API を `JIT_ENABLED=True` で起動すると、既存 DB に `jit_` で始まる 11 テーブルを作成します（冪等）。
+2. ワーカー用の DB ログインを作成し、`jit_definitions`・`jit_definition_versions`・`jit_evidence`・`jit_requests`・
+   `jit_assignments`・`jit_audit`・`jit_outbox`・`jit_alerts`・`jit_role_catalog`・`jit_standing`・`jit_worker_state`
+   に `SELECT, INSERT, UPDATE` だけを付与します（DELETE・DDL・業務テーブルへの権限は付与しない）。
+3. 資格情報ディレクトリ（例：`root:65531` の `0750`）に `client.cert.pem`・`client.key.pem`・`attestation.key`
+   （32 バイト以上の乱数の Base64）を置き、ファイルは `root:65531` の `0640` にします。
+   `attestation.key` を変えると既存の定義の署名が無効になり、定義の保存し直しが必要です。
+4. `app` ディレクトリで次を実行します。既存の `docker compose up -d` だけではワーカーは起動しません。
+
+   ```text
+   docker compose -f docker-compose.yml -f docker-compose.jit.yml --profile jit-worker up -d jit-worker
+   ```
+
+   ワーカーは非 root・読み取り専用ルート FS・capability 削除・権限昇格禁止で動作し、`JIT_WORKER_*` だけを受け取ります。
+   同時に 2 つ起動しても DB のロックで 1 つだけが動作します。
+5. 停止は同じ指定で `stop jit-worker`。停止中は期限切れのロールも削除されない点に注意してください。
+
+#### 運用
+
+- 利用者：「特権ロール (JIT)」→ 定義を選んで時間と理由を入力 → パスキーで確認 → 承認後に付与 →
+  作業後は［早期終了］。付与・終了はメールでも通知されます。
+- JIT 管理者：［定義］で作成・変更（保存時にパスキー再認証）。変更すると承認待ち・付与待ちの申請は取り消されます。
+  ［監視］でワーカー・再認証ポリシー・警告・付与中の権限・常設の割り当てを確認し、［履歴・監査］で履歴と改ざん検知を確認します。
+- 常設の割り当ての削減：JIT で必要なロールを取得できることを確認してから、緊急用アカウント以外の常設割り当てを
+  段階的に削除します。削除すると［監視］の常設一覧から消え、監査ログに記録されます。
 
 ### SIP / WebRTC ソフトフォン
 

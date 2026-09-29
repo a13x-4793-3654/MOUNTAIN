@@ -28,6 +28,7 @@ import Admin from "./pages/Admin";
 import BrewSupport from "./pages/BrewSupport";
 import BrewApprovals from "./pages/BrewApprovals";
 import BrewEnrollment from "./pages/BrewEnrollment";
+import Jit from "./pages/Jit";
 
 export default function App() {
   return (
@@ -68,6 +69,7 @@ function ProtectedApp() {
         <Route path="/doc-generated" element={<RequireScreen perm={["screen.documents", "screen.contracts"]}><DocGenerated /></RequireScreen>} />
         <Route path="/household" element={<RequireScreen perm="screen.household"><Household /></RequireScreen>} />
         <Route path="/admin" element={<RequireScreen adminOnly><Admin /></RequireScreen>} />
+        <Route path="/jit" element={<Jit />} />
       </Routes>
       </Layout>
     </AuthGate>

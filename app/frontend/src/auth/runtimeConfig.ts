@@ -7,6 +7,7 @@ export interface RuntimeConfig {
   sip: { wss_url: string; realm: string; stun: string; prefixes: string };
   cti_provider: string;
   brew?: { enrollment_enabled: boolean };
+  jit?: { enabled: boolean; auth_context: string };
 }
 
 const FALLBACK: RuntimeConfig = {
@@ -37,4 +38,8 @@ export function getRuntimeConfig(): RuntimeConfig {
 
 export function isBrewEnrollmentEnabled(config = getRuntimeConfig()): boolean {
   return config.auth_enabled === true && config.brew?.enrollment_enabled === true;
+}
+
+export function isJitEnabled(config = getRuntimeConfig()): boolean {
+  return config.auth_enabled === true && config.jit?.enabled === true && !!config.jit.auth_context;
 }

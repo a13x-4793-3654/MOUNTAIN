@@ -63,6 +63,27 @@ class Settings(BaseSettings):
     brew_tap_minutes: int = 10
     # Enables monitor schema/admin status only; collection runs in a separate worker.
     emergency_monitor_enabled: bool = False
+    # ---- JIT: just-in-time elevation of Entra directory roles (off by default) ----
+    # The API records definitions/requests/approvals with passkey step-up evidence; only the
+    # separate jit-worker (JIT_WORKER_*) holds the role-management credential.
+    jit_enabled: bool = False
+    # Conditional Access authentication context (c1..c99) that requires passkey re-authentication.
+    jit_auth_context: str = "c1"
+    # Entra group whose members manage definitions, see the audit trail and force-revoke.
+    jit_admin_group_id: str = ""
+    # Members of this group can never request (in addition to per-definition exclusions).
+    jit_excluded_group_id: str = ""
+    # Object IDs never elevated or touched (emergency access accounts), comma separated.
+    jit_protected_user_ids: str = ""
+    jit_max_minutes: int = 480
+    jit_approval_timeout_minutes: int = 60
+    jit_step_up_max_age_seconds: int = 600
+    # Read/mail credential of the API (defaults to the Brew Graph application). Never role management.
+    jit_graph_client_id: str = ""
+    jit_graph_client_secret: str = ""
+    jit_mail_from: str = ""
+    jit_notify_email_to: str = ""
+    jit_notify_teams_email_to: str = ""
     # dev モードで操作者として扱う既定ユーザー（seedの管理者）。
     dev_user_id: str = "00000000-0000-0000-0000-000000000001"
 

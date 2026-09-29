@@ -10,6 +10,9 @@ from .emergency_monitor.schema import ensure_monitor_schema
 from .brew.routes import (
     router as brew_router, BrewSecurityMiddleware, brew_http_exception_handler, start_brew, stop_brew,
 )
+from .jit.routes import (
+    router as jit_router, health_router as jit_health_router, jit_available, start_jit, stop_jit,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from .routers import (
     auth,
@@ -43,6 +46,8 @@ app.add_middleware(
 app.add_middleware(BrewSecurityMiddleware)
 app.add_exception_handler(StarletteHTTPException, brew_http_exception_handler)
 app.include_router(brew_router)
+app.include_router(jit_router)
+app.include_router(jit_health_router)
 
 
 @app.get("/api/health")
@@ -75,6 +80,7 @@ def public_config():
                 settings.brew_enabled and settings.brew_enrollment_enabled and settings.auth_mode == "entra"
             ),
         },
+        "jit": {"enabled": jit_available(), "auth_context": settings.jit_auth_context},
         "sip": {
             "wss_url": settings.sip_wss_url,
             "realm": settings.sip_realm,
@@ -173,6 +179,7 @@ async def _startup_provision_and_scheduler() -> None:
         ensure_monitor_schema(engine)
     # Brew migrations/expiry run independently of baseline provisioning and its skip flag.
     app.state.brew_cleanup = await start_brew()
+    app.state.jit_outbox = await start_jit()
     # ① 土台データ（区分・権限・アナウンス定義・システム利用者）を必要なら流し込む。
     #    失敗してもアプリは止めない（内部で例外を捕捉しログ出力）。
     try:
@@ -190,4 +197,5 @@ async def _startup_provision_and_scheduler() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown_brew() -> None:
+    await stop_jit(getattr(app.state, "jit_outbox", None))
     await stop_brew(getattr(app.state, "brew_cleanup", None))
