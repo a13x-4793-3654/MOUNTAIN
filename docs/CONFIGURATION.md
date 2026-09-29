@@ -351,6 +351,8 @@ Entra とネットワークの準備：
 6. **受信口**：Microsoft が結果を送れるよう、アプリケーション プロキシで受信口だけを公開します。
    - 受信口専用のホスト名（例 `brew-callback.<社内ドメイン>`）の A レコードを、コネクターが参照する DNS に追加します。
    - リバースプロキシでは、そのホスト名で `POST /api/brew/vid/callback` だけを API へ転送し、それ以外は拒否します。
+     結果通知には証明書の写真が含まれるため（実測で約 260 KB）、受け付けるサイズの上限を 2 MB にします。
+     公開の Brew API（`/api/brew/`）の上限 16 KB は、この受信口には適用しません（`app/frontend/nginx.conf`）。
    - アプリケーション プロキシの内部 URL は `https://<受信口のホスト名>/api/brew/vid/`、事前認証は**パススルー**にします。
      Microsoft のサービスは Entra にサインインできないため、事前認証は使えません。代わりに `BREW_VID_CALLBACK_KEY` で認証します。
    - `BREW_VID_CALLBACK_URL` には、公開した外部 URL に `callback` を付けた値を設定します。
