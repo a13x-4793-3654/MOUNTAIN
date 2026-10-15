@@ -17,6 +17,7 @@ import {
 } from "@fluentui/react-components";
 import { ArrowClockwise24Regular } from "@fluentui/react-icons";
 import { getJson, sendJson } from "../api/client";
+import { SignInRequiredError } from "./session";
 
 export interface Me {
   id: string;
@@ -117,6 +118,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setLoading(false);
         return;
       } catch (e) {
+        if (e instanceof SignInRequiredError) {
+          setLoading(false);
+          return;
+        }
         if (attempt === maxAttempts) {
           setError((e as Error).message);
         } else {

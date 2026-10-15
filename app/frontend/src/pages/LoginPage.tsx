@@ -40,8 +40,9 @@ const useStyles = makeStyles({
   err: { color: tokens.colorPaletteRedForeground1, fontSize: "12px" },
 });
 
-export default function LoginPage({ purpose = "mountain" }: {
+export default function LoginPage({ purpose = "mountain", onSignedIn }: {
   purpose?: "mountain" | "brewApproval" | "brewEnrollment";
+  onSignedIn?: () => void;
 }) {
   const s = useStyles();
   const { instance } = useMsal();
@@ -52,7 +53,9 @@ export default function LoginPage({ purpose = "mountain" }: {
     setBusy(true);
     setErr(null);
     try {
-      await instance.loginPopup(loginRequest());
+      const result = await instance.loginPopup(loginRequest());
+      if (result.account) instance.setActiveAccount(result.account);
+      onSignedIn?.();
     } catch (e) {
       setErr("サインインに失敗しました。もう一度お試しください。");
       void e;
