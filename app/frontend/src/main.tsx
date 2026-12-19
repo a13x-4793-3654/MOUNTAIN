@@ -8,6 +8,7 @@ import {
 import { BrowserRouter } from "react-router-dom";
 import { MsalProvider } from "@azure/msal-react";
 import App from "./App";
+import BrewSupport from "./pages/BrewSupport";
 import { loadRuntimeConfig, getRuntimeConfig } from "./auth/runtimeConfig";
 import { initMsal } from "./auth/msal";
 import "./index.css";
@@ -65,6 +66,7 @@ function renderMessage(root: ReactDOM.Root, title: string, detail: string, https
                 </a>
               </div>
             )}
+            <p><a href="/brew">パスワード再発行サポート（Brew）</a></p>
           </div>
         </div>
       </FluentProvider>
@@ -80,18 +82,19 @@ async function bootstrap() {
         <div
           style={{
             display: "flex",
+            flexDirection: "column",
+            gap: "20px",
             height: "100vh",
             alignItems: "center",
             justifyContent: "center",
           }}
         >
           <Spinner label="読み込み中…" />
+          <a href="/brew">パスワード再発行サポート（Brew）</a>
         </div>
       </FluentProvider>
     </React.StrictMode>
   );
-
-  await loadRuntimeConfig();
 
   // 平文 http:// のホスト名アクセスは Web Crypto が無く MSAL が動かないため、
   // 同一ホストの https:// へ自動的に開き直す（ポート番号は付けない＝標準 443）。
@@ -105,6 +108,20 @@ async function bootstrap() {
     window.location.replace(httpsUrl);
     return;
   }
+
+  // Recovery must work even when MSAL or the MOUNTAIN configuration cannot load.
+  if (/^\/brew\/?$/i.test(window.location.pathname)) {
+    root.render(
+      <React.StrictMode>
+        <FluentProvider theme={webLightTheme}>
+          <BrewSupport />
+        </FluentProvider>
+      </React.StrictMode>
+    );
+    return;
+  }
+
+  await loadRuntimeConfig();
 
   // MSAL は安全なコンテキストでのみ初期化する。失敗しても画面を固めない。
   let msal: Awaited<ReturnType<typeof initMsal>> | null = null;

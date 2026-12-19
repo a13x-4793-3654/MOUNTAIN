@@ -17,6 +17,8 @@ const useStyles = makeStyles({
     alignItems: "center",
     justifyContent: "center",
     height: "100vh",
+    overflowY: "auto",
+    padding: "20px",
     backgroundColor: tokens.colorNeutralBackground2,
   },
   card: {
@@ -28,14 +30,16 @@ const useStyles = makeStyles({
     borderRadius: "12px",
     backgroundColor: tokens.colorNeutralBackground1,
     boxShadow: tokens.shadow16,
-    minWidth: "320px",
+    width: "100%",
+    maxWidth: "480px",
+    margin: "auto",
   },
   brand: { fontWeight: 700, fontSize: "22px", letterSpacing: "0.5px" },
   sub: { color: tokens.colorNeutralForeground3, fontSize: "13px" },
   err: { color: tokens.colorPaletteRedForeground1, fontSize: "12px" },
 });
 
-export default function LoginPage() {
+export default function LoginPage({ brewApproval = false }: { brewApproval?: boolean }) {
   const s = useStyles();
   const { instance } = useMsal();
   const [busy, setBusy] = useState(false);
@@ -59,7 +63,7 @@ export default function LoginPage() {
       <div className={s.card}>
         <Logo size={48} />
         <span className={s.brand}>MOUNTAIN</span>
-        <Text className={s.sub}>債権・家計管理システム</Text>
+        <Text className={s.sub}>{brewApproval ? "Brew 承認担当者のサインイン" : "債権・家計管理システム"}</Text>
         {busy ? (
           <Spinner label="サインインしています…" />
         ) : (
@@ -68,7 +72,9 @@ export default function LoginPage() {
           </Button>
         )}
         {err && <Text className={s.err}>{err}</Text>}
-        <Text className={s.sub}>会社のアカウントでログインしてください</Text>
+        <Text className={s.sub}>{brewApproval ? "Brew 承認グループのアカウントを使用してください" : "会社のアカウントでログインしてください"}</Text>
+        <a href="/brew">パスワード再発行サポート（Brew）</a>
+        <Text className={s.sub}>サインインできない方も利用できます</Text>
       </div>
     </div>
   );

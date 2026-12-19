@@ -23,10 +23,14 @@ const useStyles = makeStyles({
 export default function RequireScreen({
   perm,
   adminOnly,
+  directoryAccess,
+  activeOnly,
   children,
 }: {
   perm?: string | string[];
   adminOnly?: boolean;
+  directoryAccess?: boolean;
+  activeOnly?: boolean;
   children: ReactNode;
 }) {
   const s = useStyles();
@@ -34,7 +38,10 @@ export default function RequireScreen({
 
   if (loading) return null;
 
-  const allowed = adminOnly
+  // users.status: 0 = active, 1 = suspended, 2 = retired.
+  const allowed = activeOnly ? !!me && me.status === 0
+    : directoryAccess ? !!me && me.status === 0 && (!!me.is_admin || (me.roles?.includes("directory_operator") ?? false))
+    : adminOnly
     ? !!me?.is_admin
     : !perm
       ? true

@@ -9,6 +9,17 @@ async function authHeaders(
   return token ? { ...base, Authorization: `Bearer ${token}` } : base;
 }
 
+/** Token-aware fetch for APIs that need status codes and structured errors. No retries. */
+export async function authenticatedFetch(
+  url: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const authenticated = await authHeaders({});
+  for (const [name, value] of Object.entries(authenticated)) headers.set(name, value);
+  return fetch(url, { ...init, headers });
+}
+
 export interface ContractListItem {
   id: string;
   contract_no: string;

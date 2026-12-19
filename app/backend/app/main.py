@@ -5,6 +5,13 @@ from sqlalchemy import text
 from .config import settings
 from .auth import get_current_user, require_admin, require_screen, enforce_action
 from .db import engine
+from .brew.routes import (
+    router as brew_router, BrewSecurityMiddleware, brew_http_exception_handler, start_brew, stop_brew,
+)
+from .directory.routes import (
+    router as directory_router, DirectorySecurityMiddleware, start_directory, stop_directory,
+)
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from .routers import (
     auth,
     contracts,
@@ -34,6 +41,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(BrewSecurityMiddleware)
+app.add_middleware(DirectorySecurityMiddleware)
+app.add_exception_handler(StarletteHTTPException, brew_http_exception_handler)
+app.include_router(brew_router)
+app.include_router(directory_router)
 
 
 @app.get("/api/health")
@@ -151,6 +163,8 @@ app.include_router(admin.router, dependencies=[Depends(require_admin)])
 async def _startup_provision_and_scheduler() -> None:
     """起動時：①本番導入用の土台データを自動セットアップ（空DBのみ・冪等）
     ②DF専用のモックデータ自動初期化スケジューラを開始（無効時は何もしない）。"""
+    # Brew migrations/expiry run independently of baseline provisioning and its skip flag.
+    app.state.brew_cleanup = await start_brew()
     # ① 土台データ（区分・権限・アナウンス定義・システム利用者）を必要なら流し込む。
     #    失敗してもアプリは止めない（内部で例外を捕捉しログ出力）。
     try:
@@ -160,7 +174,14 @@ async def _startup_provision_and_scheduler() -> None:
     except Exception as e:  # 念のための二重ガード（ここで落とさない）
         print(f"[bootstrap] startup hook 例外（継続）: {e}", flush=True)
 
+    app.state.directory_cleanup = await start_directory()
     # ② スケジューラ開始（DF専用のモックデータ自動初期化）。
     from .scheduler import start_scheduler
 
     start_scheduler()
+
+
+@app.on_event("shutdown")
+async def _shutdown_brew() -> None:
+    await stop_directory(getattr(app.state, "directory_cleanup", None))
+    await stop_brew(getattr(app.state, "brew_cleanup", None))

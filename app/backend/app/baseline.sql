@@ -84,6 +84,10 @@ SELECT setval(pg_get_serial_sequence('roles', 'id'), GREATEST((SELECT MAX(id) FR
 UPDATE roles SET is_builtin = TRUE
  WHERE role_key IN ('admin', 'contract_operator', 'approver', 'reviewer', 'viewer');
 
+INSERT INTO roles (role_key, role_name, description, is_builtin)
+VALUES ('directory_operator', 'AD 操作担当', 'Entra グループ対応で明示的に割り当てる AD 操作担当', TRUE)
+ON CONFLICT (role_key) DO NOTHING;
+
 -- ---------------------------------------------------------------------
 -- 4) 権限（パーミッション）カタログ（画面14 + 操作20）
 --    category='screen'：各画面の表示可否 / 'action'：登録・編集・消込・開示などの操作可否
@@ -103,6 +107,7 @@ INSERT INTO permissions (perm_key, perm_name, category, sort_order) VALUES
   ('screen.documents',  '差し込み印刷・作成履歴', 'screen', 120),
   ('screen.household',  '家計簿',                 'screen', 130),
   ('screen.admin',      '管理',                   'screen', 140),
+  ('screen.directory',  'AD ユーザー管理',         'screen', 150),
   ('action.contract.create',   '契約：新規登録',                                     'action', 210),
   ('action.contract.update',   '契約：編集',                                         'action', 211),
   ('action.contract.delete',   '契約：削除',                                         'action', 212),
@@ -122,7 +127,8 @@ INSERT INTO permissions (perm_key, perm_name, category, sort_order) VALUES
   ('action.document.template', '差し込み：テンプレート作成・編集・削除',             'action', 270),
   ('action.document.generate', '差し込み：印刷実行・作成履歴管理',                   'action', 271),
   ('action.household.manage',  '家計簿：登録・編集・削除',                           'action', 280),
-  ('action.sensitive.reveal',  '機微情報：口座・カード番号の開示',                   'action', 290)
+  ('action.sensitive.reveal',  '機微情報：口座・カード番号の開示',                   'action', 290),
+  ('action.directory.manage',  'AD 操作（承認対象は別途承認）',                       'action', 300)
 ON CONFLICT (perm_key) DO NOTHING;
 
 -- ---------------------------------------------------------------------
@@ -134,6 +140,7 @@ SELECT r.id, p.perm_key
 FROM roles r
 JOIN permissions p ON (
       (r.role_key = 'admin')
+   OR (r.role_key = 'directory_operator' AND p.perm_key IN ('screen.directory', 'action.directory.manage'))
    OR (r.role_key = 'contract_operator' AND p.perm_key IN (
         'screen.home','screen.contracts','screen.billing','screen.companies','screen.persons',
         'screen.accounts','screen.cti','screen.files','screen.originals','screen.documents',

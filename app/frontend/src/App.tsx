@@ -25,8 +25,23 @@ import DocMerge from "./pages/DocMerge";
 import DocGenerated from "./pages/DocGenerated";
 import Household from "./pages/Household";
 import Admin from "./pages/Admin";
+import BrewSupport from "./pages/BrewSupport";
+import BrewApprovals from "./pages/BrewApprovals";
+import Directory from "./pages/Directory";
+import AccountPassword from "./pages/AccountPassword";
+import DirectoryApprovals from "./pages/DirectoryApprovals";
 
 export default function App() {
+  return (
+    <Routes>
+      <Route path="/brew" element={<BrewSupport />} />
+      <Route path="/brew/approvals" element={<BrewApprovals />} />
+      <Route path="/*" element={<ProtectedApp />} />
+    </Routes>
+  );
+}
+
+function ProtectedApp() {
   return (
     <AuthGate>
       <Layout>
@@ -54,6 +69,9 @@ export default function App() {
         <Route path="/doc-generated" element={<RequireScreen perm={["screen.documents", "screen.contracts"]}><DocGenerated /></RequireScreen>} />
         <Route path="/household" element={<RequireScreen perm="screen.household"><Household /></RequireScreen>} />
         <Route path="/admin" element={<RequireScreen adminOnly><Admin /></RequireScreen>} />
+        <Route path="/directory" element={<RequireScreen directoryAccess><Directory /></RequireScreen>} />
+        <Route path="/directory/approvals" element={<RequireScreen directoryAccess><DirectoryApprovals /></RequireScreen>} />
+        <Route path="/account/password" element={<RequireScreen activeOnly><AccountPassword /></RequireScreen>} />
       </Routes>
       </Layout>
     </AuthGate>
