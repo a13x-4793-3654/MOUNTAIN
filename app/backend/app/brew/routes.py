@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import logging
 from contextlib import suppress
 from functools import lru_cache
@@ -8,7 +10,8 @@ from typing import Literal
 from uuid import UUID
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -21,10 +24,15 @@ from ..db import engine
 from ..request_safety import SensitiveInputRoute
 from .gateway import ProviderError
 from .schema import ensure_brew_schema
-from .security import COOKIE_NAME, COOKIE_PATH, SECURITY_HEADERS, configuration_errors
+from .security import (
+    CALLBACK_PATH, COOKIE_NAME, COOKIE_PATH, SECURITY_HEADERS, configuration_errors, idv_partner,
+    linked_configuration_errors,
+)
 from .service import BrewService, WORKFLOW_TTL
 
 logger = logging.getLogger("mountain.brew")
+# A presentation callback carries the credential claims, including its photo.
+CALLBACK_MAX_BYTES = 2_000_000
 
 
 def require_enabled() -> None:
@@ -40,12 +48,12 @@ def get_service() -> BrewService:
     return BrewService(engine, settings)
 
 
-def require_approver(request: Request, service: BrewService = Depends(get_service)) -> dict:
+def authenticated_brew_user(request: Request, missing_detail: str) -> dict:
     require_enabled()
     authorization = request.headers.get("Authorization", "")
     scheme, _, token = authorization.partition(" ")
     if scheme.casefold() != "bearer" or not token:
-        raise HTTPException(401, "承認操作には Entra ID のユーザー認証が必要です。")
+        raise HTTPException(401, missing_detail)
     payload = _verify_token(token)
     try:
         oid = str(UUID(payload["oid"]))
@@ -57,19 +65,42 @@ def require_approver(request: Request, service: BrewService = Depends(get_servic
             or "access_as_user" not in payload["scp"].split()
             or payload.get("idtyp") == "app"):
         raise HTTPException(403, "同一テナントの access_as_user 権限を持つユーザートークンが必要です。")
+    upn = payload.get("preferred_username") or payload.get("upn") or payload.get("unique_name") or ""
+    name = payload.get("name") or upn or oid
+    if not isinstance(upn, str) or not isinstance(name, str):
+        raise HTTPException(401, "ユーザーの認証情報が正しくありません。")
+    return {"oid": oid, "upn": upn[:320], "name": name[:256], "iat": payload.get("iat")}
+
+
+def require_approver(request: Request, service: BrewService = Depends(get_service)) -> dict:
+    actor = authenticated_brew_user(request, "承認操作には Entra ID のユーザー認証が必要です。")
     try:
-        allowed = service.gateway.member(oid, settings.brew_approver_group_id)
+        allowed = service.gateway.member(actor["oid"], settings.brew_approver_group_id)
     except ProviderError as exc:
         logger.warning("Brew approver membership unavailable operation=%s", exc.operation)
         raise HTTPException(503, "現在、承認者グループへの所属を確認できません。時間を置いて再度お試しください。") from None
     if not allowed:
         raise HTTPException(403, "Brew 承認者グループへの所属が必要です。")
     # No users query, auto-provisioning, roles, administrator override or development bypass.
-    upn = payload.get("preferred_username") or payload.get("upn") or payload.get("unique_name") or ""
-    name = payload.get("name") or upn or oid
-    if not isinstance(upn, str) or not isinstance(name, str):
-        raise HTTPException(401, "ユーザーの認証情報が正しくありません。")
-    return {"oid": oid, "upn": upn[:320], "name": name[:256]}
+    return actor
+
+
+def require_enrollee(request: Request, service: BrewService = Depends(get_service)) -> dict:
+    if not settings.brew_enrollment_enabled:
+        raise HTTPException(503, "本人確認の事前登録ポータルは無効になっています。")
+    actor = authenticated_brew_user(request, "事前登録ポータルには Entra ID のサインインが必要です。")
+    try:
+        allowed = service.gateway.member(actor["oid"], settings.brew_identity_group_id)
+        if not allowed:
+            raise HTTPException(403, "Brew の復旧対象グループへの所属が必要です。")
+        profile = service.gateway.profile(actor["oid"])
+    except ProviderError as exc:
+        logger.warning("Brew enrollment identity unavailable operation=%s", exc.operation)
+        raise HTTPException(503, "現在、事前登録の対象アカウントを確認できません。時間を置いて再度お試しください。") from None
+    if not profile or profile["id"] != actor["oid"] or profile.get("accountEnabled") is not True:
+        raise HTTPException(403, "このアカウントでは事前登録ポータルを利用できません。")
+    return {"oid": profile["id"], "upn": profile["userPrincipalName"],
+            "name": profile.get("displayName") or profile["userPrincipalName"]}
 
 
 class BrewRoute(SensitiveInputRoute):
@@ -86,13 +117,14 @@ class Body(BaseModel):
 
 class StartBody(Body):
     upn: str = Field(min_length=3, max_length=320, pattern=r"^[^\s@]+@[^\s@]+$")
-    given_name: str = Field(min_length=1, max_length=128)
-    surname: str = Field(min_length=1, max_length=128)
+    # One part may be empty only when that part is not registered for the account.
+    given_name: str = Field(default="", max_length=128)
+    surname: str = Field(default="", max_length=128)
 
     @model_validator(mode="after")
     def names_not_blank(self):
-        if not self.given_name.strip() or not self.surname.strip():
-            raise ValueError("名と姓を入力してください。")
+        if not self.given_name.strip() and not self.surname.strip():
+            raise ValueError("名または姓を入力してください。")
         return self
 
 
@@ -116,6 +148,33 @@ class DecisionBody(Body):
         return self
 
 
+class EnrollmentAccount(BaseModel):
+    oid: UUID
+    upn: str
+    name: str
+
+
+class EnrollmentCapabilities(BaseModel):
+    kyc_start: Literal[False] = False
+    face_check: Literal[False] = False
+    automatic_tap: Literal[False] = False
+
+
+class EnrollmentRequirement(BaseModel):
+    code: Literal["credential_specification", "integration_contract", "pricing"]
+    status: Literal["unconfirmed"] = "unconfirmed"
+
+
+class EnrollmentStatus(BaseModel):
+    stage: Literal["preparation"] = "preparation"
+    # Display name of the configured identity verification partner (BREW_VID_ACCEPTED_ISSUER).
+    provider: str
+    account: EnrollmentAccount
+    credential_status: Literal["unknown"] = "unknown"
+    capabilities: EnrollmentCapabilities = Field(default_factory=EnrollmentCapabilities)
+    requirements: list[EnrollmentRequirement]
+
+
 def cookie(request: Request) -> str | None:
     return request.cookies.get(COOKIE_NAME)
 
@@ -129,6 +188,16 @@ def client_ip(request: Request) -> str:
 @router.get("/session")
 def session(request: Request, service: BrewService = Depends(get_service)):
     return service.session(cookie(request))
+
+
+@router.get("/enrollment", response_model=EnrollmentStatus)
+def enrollment(account: dict = Depends(require_enrollee)):
+    # No issuance, credential lookup or callback is available in this preparation phase.
+    return EnrollmentStatus(provider=idv_partner(settings)[0], account=EnrollmentAccount(**account), requirements=[
+        EnrollmentRequirement(code="credential_specification"),
+        EnrollmentRequirement(code="integration_contract"),
+        EnrollmentRequirement(code="pricing"),
+    ])
 
 
 @router.post("/start")
@@ -167,6 +236,49 @@ def decision(request_id: UUID, body: DecisionBody, actor: dict = Depends(require
     return service.decision(str(request_id), body.decision, body.reason, actor)
 
 
+@router.post("/linked")
+def linked(body: Body, request: Request, service: BrewService = Depends(get_service)):
+    # The bearer token belongs to the identity account; the cookie to the business account.
+    actor = authenticated_brew_user(request, "本人確認用アカウントでのサインインが必要です。")
+    return service.linked_sign_in(cookie(request), client_ip(request), actor)
+
+
+async def read_limited_json(request: Request, limit: int) -> dict:
+    declared = request.headers.get("content-length", "")
+    if declared and (not declared.isdigit() or int(declared) > limit):
+        raise HTTPException(413, "要求が大きすぎます。")
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(413, "要求が大きすぎます。")
+        chunks.append(chunk)
+    try:
+        value = json.loads(b"".join(chunks))
+    except ValueError:
+        raise HTTPException(400, "要求の形式が正しくありません。") from None
+    if not isinstance(value, dict):
+        raise HTTPException(400, "要求の形式が正しくありません。")
+    return value
+
+
+@router.post("/vid/callback", include_in_schema=False)
+async def presentation_callback(request: Request, background: BackgroundTasks,
+                                service: BrewService = Depends(get_service)):
+    # Server-to-server callback from Microsoft Entra Verified ID; no browser cookie or origin.
+    if not service.linked_available():
+        raise HTTPException(404, "Not Found")
+    key = request.headers.get("api-key", "")
+    if not hmac.compare_digest(key.encode(), settings.brew_vid_callback_key.encode()):
+        raise HTTPException(401, "認証に失敗しました。")
+    body = await read_limited_json(request, CALLBACK_MAX_BYTES)
+    workflow_id = await asyncio.to_thread(service.presentation_callback, body)
+    if workflow_id:
+        # Respond first; issuance is reserved already and is never retried after a lost result.
+        background.add_task(service.issue_linked, workflow_id)
+    return {"status": "accepted"}
+
+
 class BrewSecurityMiddleware:
     """Prefix-wide headers, same-origin writes and sanitized last-resort errors."""
     def __init__(self, app):
@@ -192,11 +304,13 @@ class BrewSecurityMiddleware:
             require_enabled()
             headers = dict(scope.get("headers", []))
             origin = headers.get(b"origin", b"").decode("latin-1")
+            # The Verified ID callback authenticates with its own key instead of browser checks.
+            callback = scope["method"] == "POST" and path == CALLBACK_PATH
             # Override the application's potentially permissive CORS configuration for reads,
             # too: SameSite cookies can accompany requests from another same-site subdomain.
-            if origin and origin != settings.brew_public_origin:
+            if origin and origin != settings.brew_public_origin and not callback:
                 raise HTTPException(403, "別のサイトから Brew の操作を行うことはできません。")
-            if scope["method"] not in {"GET", "HEAD", "OPTIONS"}:
+            if scope["method"] not in {"GET", "HEAD", "OPTIONS"} and not callback:
                 if (headers.get(b"x-brew-request") != b"1"
                         or origin != settings.brew_public_origin):
                     raise HTTPException(403, "正規の Brew 画面から操作してください。")
@@ -232,6 +346,9 @@ async def start_brew():
     if errors:
         logger.error("Brew is unavailable: invalid configuration fields=%s", ",".join(errors))
         return None
+    if settings.brew_linked_enabled and (linked_errors := linked_configuration_errors(settings)):
+        # Only route C stays off; the existing recovery routes keep running.
+        logger.error("Brew route C is unavailable: invalid configuration fields=%s", ",".join(linked_errors))
     # Schema errors are fatal when enabled: never serve a partially initialized recovery service.
     await asyncio.to_thread(ensure_brew_schema, engine)
     await asyncio.to_thread(get_service().sweep)

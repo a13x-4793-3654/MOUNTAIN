@@ -5,11 +5,16 @@ from sqlalchemy import text
 from .config import settings
 from .auth import get_current_user, require_admin, require_screen, enforce_action
 from .db import engine
+from .emergency_monitor.routes import router as emergency_monitor_router, health_router as emergency_monitor_health_router
+from .emergency_monitor.schema import ensure_monitor_schema
 from .brew.routes import (
     router as brew_router, BrewSecurityMiddleware, brew_http_exception_handler, start_brew, stop_brew,
 )
 from .directory.routes import (
     router as directory_router, DirectorySecurityMiddleware, start_directory, stop_directory,
+)
+from .jit.routes import (
+    router as jit_router, health_router as jit_health_router, jit_available, start_jit, stop_jit,
 )
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from .routers import (
@@ -46,6 +51,8 @@ app.add_middleware(DirectorySecurityMiddleware)
 app.add_exception_handler(StarletteHTTPException, brew_http_exception_handler)
 app.include_router(brew_router)
 app.include_router(directory_router)
+app.include_router(jit_router)
+app.include_router(jit_health_router)
 
 
 @app.get("/api/health")
@@ -73,6 +80,12 @@ def public_config():
             "client_id": settings.entra_spa_client_id,
             "api_scope": scope,
         },
+        "brew": {
+            "enrollment_enabled": (
+                settings.brew_enabled and settings.brew_enrollment_enabled and settings.auth_mode == "entra"
+            ),
+        },
+        "jit": {"enabled": jit_available(), "auth_context": settings.jit_auth_context},
         "sip": {
             "wss_url": settings.sip_wss_url,
             "realm": settings.sip_realm,
@@ -157,14 +170,21 @@ app.include_router(
 )
 # 管理画面は管理者のみ（ユーザー・ロール・区分・監査ログの管理）
 app.include_router(admin.router, dependencies=[Depends(require_admin)])
+app.include_router(emergency_monitor_router, dependencies=[Depends(require_admin)])
+app.include_router(emergency_monitor_health_router)
 
 
 @app.on_event("startup")
 async def _startup_provision_and_scheduler() -> None:
     """起動時：①本番導入用の土台データを自動セットアップ（空DBのみ・冪等）
     ②DF専用のモックデータ自動初期化スケジューラを開始（無効時は何もしない）。"""
+    if settings.emergency_monitor_enabled:
+        if settings.auth_mode != "entra" or settings.mock_reset_enabled:
+            raise RuntimeError("Emergency monitoring requires Entra authentication and no mock reset")
+        ensure_monitor_schema(engine)
     # Brew migrations/expiry run independently of baseline provisioning and its skip flag.
     app.state.brew_cleanup = await start_brew()
+    app.state.jit_outbox = await start_jit()
     # ① 土台データ（区分・権限・アナウンス定義・システム利用者）を必要なら流し込む。
     #    失敗してもアプリは止めない（内部で例外を捕捉しログ出力）。
     try:
@@ -184,4 +204,5 @@ async def _startup_provision_and_scheduler() -> None:
 @app.on_event("shutdown")
 async def _shutdown_brew() -> None:
     await stop_directory(getattr(app.state, "directory_cleanup", None))
+    await stop_jit(getattr(app.state, "jit_outbox", None))
     await stop_brew(getattr(app.state, "brew_cleanup", None))

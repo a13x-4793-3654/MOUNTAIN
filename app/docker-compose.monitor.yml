@@ -1,0 +1,41 @@
+services:
+  emergency-monitor:
+    profiles: ["emergency-monitor"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.monitor
+    user: "${EMERGENCY_MONITOR_UID:-65532}:${EMERGENCY_MONITOR_GID:-65532}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      EMERGENCY_MONITOR_ENABLED: ${EMERGENCY_MONITOR_ENABLED:-False}
+      EMERGENCY_MONITOR_ENVIRONMENT: ${EMERGENCY_MONITOR_ENVIRONMENT:-disabled}
+      EMERGENCY_MONITOR_DATABASE_URL: ${EMERGENCY_MONITOR_DATABASE_URL:-}
+      EMERGENCY_MONITOR_TENANT_ID: ${EMERGENCY_MONITOR_TENANT_ID:-}
+      EMERGENCY_MONITOR_TARGET_USER_ID: ${EMERGENCY_MONITOR_TARGET_USER_ID:-}
+      EMERGENCY_MONITOR_TARGET_UPN: ${EMERGENCY_MONITOR_TARGET_UPN:-}
+      EMERGENCY_MONITOR_READER_CLIENT_ID: ${EMERGENCY_MONITOR_READER_CLIENT_ID:-}
+      EMERGENCY_MONITOR_READER_CERTIFICATE_PATH: /run/monitor-credentials/client.cert.pem
+      EMERGENCY_MONITOR_READER_PRIVATE_KEY_PATH: /run/monitor-credentials/client.key.pem
+      EMERGENCY_MONITOR_NOTIFICATIONS_ENABLED: ${EMERGENCY_MONITOR_NOTIFICATIONS_ENABLED:-False}
+      EMERGENCY_MONITOR_SENDER_CLIENT_ID: ${EMERGENCY_MONITOR_SENDER_CLIENT_ID:-}
+      EMERGENCY_MONITOR_SENDER_CERTIFICATE_PATH: /run/monitor-credentials/sender.cert.pem
+      EMERGENCY_MONITOR_SENDER_PRIVATE_KEY_PATH: /run/monitor-credentials/sender.key.pem
+      EMERGENCY_MONITOR_MAIL_FROM: ${EMERGENCY_MONITOR_MAIL_FROM:-}
+      EMERGENCY_MONITOR_EMAIL_TO: ${EMERGENCY_MONITOR_EMAIL_TO:-}
+      EMERGENCY_MONITOR_TEAMS_EMAIL_TO: ${EMERGENCY_MONITOR_TEAMS_EMAIL_TO:-}
+    volumes:
+      - type: bind
+        source: ${EMERGENCY_MONITOR_HOST_CREDENTIALS_DIR:-/etc/mountain-emergency-monitor/credentials}
+        target: /run/monitor-credentials
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
+    restart: unless-stopped
+    stop_grace_period: 45s

@@ -13,6 +13,7 @@ from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 from cryptography.fernet import InvalidToken
 from sqlalchemy.exc import SQLAlchemyError
+from pydantic import SecretStr
 
 from ..auth import CurrentUser, _resolve_entra_user, _verify_token
 from ..config import settings
@@ -25,6 +26,11 @@ from .native import REQUIRED_PROTOCOL_VERSION
 from .schema import ensure_directory_schema
 from .security import workflow_configuration_errors
 from .service import DirectoryService
+from .cloud import (
+    CloudRecoveryRequest, CloudRecoveryResult, CloudRecoveryReveal, CloudRecoveryService,
+    DelegatedRecoveryGateway,
+)
+from ..brew.gateway import ProviderError
 from .schemas import (
     ApprovalPage, ApprovalProposal, ApprovalRequest, ApprovalReview, ApprovalState, ApproveRequest,
     ChangeOwnPassword, DirectoryAccess, DirectoryStatus, EmptyBody, Operation, OperationPage,
@@ -108,6 +114,23 @@ def get_service() -> DirectoryService:
     if _startup_failed:
         raise HTTPException(503, "AD 管理の保存領域を初期化できません。管理者に構成の確認を依頼してください。")
     return get_history_service()
+
+
+def get_cloud_service(service: DirectoryService = Depends(get_service)) -> CloudRecoveryService:
+    return CloudRecoveryService(engine, settings, service)
+
+
+def get_cloud_gateway(request: Request,
+                      actor: DirectoryActor = Depends(require_directory_operator)) -> DelegatedRecoveryGateway:
+    return DelegatedRecoveryGateway(settings, SecretStr(request.headers["Authorization"].partition(" ")[2]))
+
+
+def invoke_cloud(method, *args):
+    try:
+        return invoke_service(method, *args)
+    except ProviderError as error:
+        logger.warning("Directory cloud request unavailable operation=%s", error.operation)
+        raise HTTPException(503, "Entra の委任権限・操作者の管理ロール・対象グループ・接続を確認してください。再発行はせず元の操作 ID で確認してください。") from None
 
 
 @contextmanager
@@ -246,7 +269,39 @@ def update_attributes(user_id: UUID, body: UpdateAttributes,
 def reset_password(user_id: UUID, body: ResetPassword,
                    actor: DirectoryActor = Depends(require_directory_operator),
                    service: DirectoryService = Depends(get_service)):
+    if settings.directory_cloud_recovery_enabled:
+        raise HTTPException(409, "Entra 起点の復旧が有効です。Entra / AD のパスワード再設定を使用してください。AD のみの再設定は行いません。")
     return invoke_service(service.reset_password, actor, user_id, body)
+
+
+@router.get("/cloud-recovery/config")
+def cloud_recovery_config(actor: DirectoryActor = Depends(require_directory_operator),
+                          service: CloudRecoveryService = Depends(get_cloud_service)):
+    return service.configuration()
+
+
+@router.post("/users/{user_id}/cloud-recovery", response_model=CloudRecoveryResult)
+def start_cloud_recovery(user_id: UUID, body: CloudRecoveryRequest,
+                         actor: DirectoryActor = Depends(require_directory_operator),
+                         service: CloudRecoveryService = Depends(get_cloud_service),
+                         gateway: DelegatedRecoveryGateway = Depends(get_cloud_gateway)):
+    return invoke_cloud(service.start, actor, user_id, body, gateway)
+
+
+@router.get("/cloud-recovery/{operation_id}", response_model=CloudRecoveryResult)
+def cloud_recovery_status(operation_id: UUID,
+                          actor: DirectoryActor = Depends(require_directory_operator),
+                          service: CloudRecoveryService = Depends(get_cloud_service),
+                          gateway: DelegatedRecoveryGateway = Depends(get_cloud_gateway)):
+    return invoke_cloud(service.get, actor, operation_id, gateway)
+
+
+@router.post("/cloud-recovery/{operation_id}/reveal", response_model=CloudRecoveryReveal)
+def reveal_cloud_recovery(operation_id: UUID, body: RevealPassword,
+                          actor: DirectoryActor = Depends(require_directory_operator),
+                          service: CloudRecoveryService = Depends(get_cloud_service),
+                          gateway: DelegatedRecoveryGateway = Depends(get_cloud_gateway)):
+    return invoke_cloud(service.reveal, actor, operation_id, gateway)
 
 
 @router.post("/users/{user_id}/rename", response_model=Operation)

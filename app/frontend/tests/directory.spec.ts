@@ -6,6 +6,7 @@ import {
   attributeChange, attributeReadonlyReason, isDn, validateAttribute, validateEdit, validateOwnPassword,
 } from "../src/api/directoryValidation";
 import { base64ToSid, directoryEditForConnector, directoryUserForEditor, sidToBase64 } from "../src/api/directoryValues";
+import type { CloudRecoveryResult } from "../src/api/cloudRecovery";
 
 const firstId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const secondId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -101,6 +102,9 @@ async function mockDirectory(page: Page, options: MockOptions = {}) {
     const request = route.request();
     const url = new URL(request.url());
     const path = url.pathname;
+    if (path === "/api/directory/cloud-recovery/config") return route.fulfill({ json: {
+      enabled: false, password_enabled: false, tap_minutes: 60,
+    } });
     calls.push(path);
     if (path === "/api/config") return route.fulfill({ json: {
       auth_enabled: options.auth ?? false,
@@ -207,6 +211,55 @@ async function selectAlice(page: Page) {
   await page.goto("/directory");
   await page.getByRole("button", { name: /Alice Example alice/ }).click();
   await expect(page.getByRole("region", { name: "選択したユーザー" })).toContainText(firstId);
+}
+async function mockCloudRecovery(page: Page, options: {
+  passwordEnabled?: boolean; abortStart?: boolean; abortReveal?: boolean;
+} = {}) {
+  await mockDirectory(page);
+  const starts: { operation_id: string; expected_version: string; confirmed: boolean; kind: "password" | "tap" }[] = [];
+  let operation: CloudRecoveryResult | undefined;
+  let reveals = 0;
+  await page.route(/\/api\/directory\/(?:cloud-recovery\/|users\/[^/]+\/cloud-recovery$)/, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/config")) return route.fulfill({ json: {
+      enabled: true, password_enabled: options.passwordEnabled ?? true, tap_minutes: 60,
+    } });
+    if (path.endsWith("/reveal")) {
+      reveals++;
+      if (options.abortReveal) return route.abort("connectionreset");
+      return route.fulfill({ json: {
+        operation_id: operation?.operation_id, kind: operation?.kind, value: "Fixture-Recovery+123",
+      } });
+    }
+    if (route.request().method() === "POST") {
+      const body = route.request().postDataJSON();
+      starts.push(body);
+      const state = options.abortStart ? "unknown" : body.kind === "tap" ? "succeeded" : "pending";
+      operation = {
+        operation_id: body.operation_id, user_id: firstId, kind: body.kind, state,
+        message: state === "pending" ? "Entra の処理は保留中" : state === "unknown" ? "変更結果が不明" : "Entra の処理完了",
+        expires_at: new Date(Date.now() + 900000).toISOString(),
+        reveal_available: state === "succeeded", consumed: false,
+      };
+      if (options.abortStart) return route.abort("connectionreset");
+    }
+    return route.fulfill({ json: operation });
+  });
+  return {
+    starts, reveals: () => reveals,
+    finish: () => {
+      if (operation) operation = { ...operation, state: "succeeded", message: "Entra の処理完了", reveal_available: true };
+    },
+  };
+}
+async function confirmCloudRecovery(page: Page, kind: "password" | "tap") {
+  await page.getByRole("button", {
+    name: kind === "tap" ? "TAP を発行" : "Entra / AD パスワードをリセット", exact: true,
+  }).click();
+  await page.getByRole("checkbox", { name: "権限者として本人・対象・安全な受け渡し方法を確認しました" }).check();
+  await page.getByRole("button", {
+    name: kind === "tap" ? "確認してTAP を発行" : "確認してパスワードを再設定", exact: true,
+  }).click();
 }
 async function reviewDescription(page: Page) {
   await page.getByLabel("description 値 1", { exact: true }).fill("Reviewed change");
@@ -1896,6 +1949,7 @@ for (const readFails of [false, true]) {
       await page.getByRole("button", { name: "この申請の状況を確認" }).click();
       await expect.poll(() => approvals.calls.filter((value) => value === `GET /api/directory/approvals/${historyId}`).length).toBe(3);
     }
+
     await expect(detail).toContainText("基準変更・再申請が必要");
     await expect(detail).toContainText("古い基準への自動再適用は行いません");
     await expect(page.getByRole("button", { name: "この申請を却下" })).toBeDisabled();
@@ -1903,3 +1957,79 @@ for (const readFails of [false, true]) {
     expect(api.calls.some((path) => /\/directory\/(users|operations|self)/.test(path))).toBe(false);
   });
 }
+
+test("cloud recovery waits for Entra completion, never uses the legacy reset, and reveals once", async ({ page }) => {
+  const api = await mockCloudRecovery(page);
+  await selectAlice(page);
+  await expect(page.getByRole("button", { name: "AD パスワードをリセット", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Entra / AD パスワードをリセット", exact: true }).click();
+  await expect(page.getByRole("button", { name: "確認してパスワードを再設定" })).toBeDisabled();
+  await page.getByRole("checkbox", { name: "権限者として本人・対象・安全な受け渡し方法を確認しました" }).check();
+  await page.getByRole("button", { name: "確認してパスワードを再設定" }).click();
+  await expect(page.getByText("Entra の処理は保留中", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "生成値を一度だけ表示" })).toHaveCount(0);
+  expect(api.starts).toHaveLength(1);
+  expect(api.starts[0]).toMatchObject({ expected_version: initialVersion, confirmed: true, kind: "password" });
+  api.finish();
+  await page.getByRole("button", { name: "元の操作の結果を確認" }).click();
+  await page.getByRole("checkbox", { name: "一回限りの表示を了承し、安全に本人へ受け渡します" }).check();
+  await page.getByRole("button", { name: "生成値を一度だけ表示" }).click();
+  await expect(page.getByLabel("一時パスワード", { exact: true })).toHaveValue("Fixture-Recovery+123");
+  expect(api.reveals()).toBe(1);
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("Fixture-Recovery+123");
+  await page.getByRole("button", { name: /Bob Example bob/ }).click();
+  await expect(page.getByLabel("一時パスワード", { exact: true })).toHaveCount(0);
+});
+
+test("cloud recovery can issue a TAP without writeback and never retries an uncertain reveal", async ({ page }) => {
+  const api = await mockCloudRecovery(page, { passwordEnabled: false, abortReveal: true });
+  await selectAlice(page);
+  await expect(page.getByRole("button", { name: "Entra / AD パスワードをリセット", exact: true })).toBeDisabled();
+  await confirmCloudRecovery(page, "tap");
+  await page.getByRole("checkbox", { name: "一回限りの表示を了承し、安全に本人へ受け渡します" }).check();
+  await page.getByRole("button", { name: "生成値を一度だけ表示" }).click();
+  await expect(page.getByText("一回限りの表示を要求済みです。通信途絶でも再取得しません。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "生成値を一度だけ表示" })).toHaveCount(0);
+  expect(api.reveals()).toBe(1);
+  expect(api.starts[0].kind).toBe("tap");
+  expect(api.starts).toHaveLength(1);
+});
+
+test("cloud recovery preserves the original operation after an uncertain send without automatic replay", async ({ page }) => {
+  const api = await mockCloudRecovery(page, { abortStart: true });
+  await selectAlice(page);
+  await confirmCloudRecovery(page, "password");
+  await expect(page.getByRole("button", { name: "元の操作の結果を確認" })).toBeEnabled();
+  await page.getByRole("button", { name: "元の操作の結果を確認" }).click();
+  await expect(page.getByText("変更結果が不明", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "生成値を一度だけ表示" })).toHaveCount(0);
+  expect(api.starts).toHaveLength(1);
+  await expect(page.getByText(`操作 ID: ${api.starts[0].operation_id}`, { exact: false })).toBeVisible();
+});
+
+test("cloud recovery resumes the original operation after navigation without another write", async ({ page }) => {
+  const api = await mockCloudRecovery(page);
+  await selectAlice(page);
+  await confirmCloudRecovery(page, "password");
+  await expect(page.getByText("Entra の処理は保留中", { exact: true })).toBeVisible();
+  const id = api.starts[0].operation_id;
+  await page.getByRole("button", { name: /Bob Example bob/ }).click();
+  await page.getByRole("button", { name: /Alice Example alice/ }).click();
+  await page.getByLabel("既存の操作 ID", { exact: true }).fill(id);
+  await page.getByRole("button", { name: "再送せず既存の操作を確認" }).click();
+  await expect(page.getByText("Entra の処理は保留中", { exact: true })).toBeVisible();
+  expect(api.starts).toHaveLength(1);
+});
+
+test("cloud recovery clears a disclosed TAP at its display deadline", async ({ page }) => {
+  await page.clock.install();
+  const api = await mockCloudRecovery(page, { passwordEnabled: false });
+  await selectAlice(page);
+  await confirmCloudRecovery(page, "tap");
+  await page.getByRole("checkbox", { name: "一回限りの表示を了承し、安全に本人へ受け渡します" }).check();
+  await page.getByRole("button", { name: "生成値を一度だけ表示" }).click();
+  await expect(page.getByLabel("Temporary Access Pass", { exact: true })).toHaveValue("Fixture-Recovery+123");
+  await page.clock.fastForward(900001);
+  await expect(page.getByLabel("Temporary Access Pass", { exact: true })).toHaveCount(0);
+  expect(api.reveals()).toBe(1);
+});

@@ -1,5 +1,5 @@
 from sqlalchemy import (
-    Boolean, CheckConstraint, Column, DateTime, Index, LargeBinary, MetaData, String, Table, Text, text,
+    Boolean, CheckConstraint, Column, DateTime, Index, LargeBinary, MetaData, String, Table, Text, text, update,
 )
 
 metadata = MetaData()
@@ -65,6 +65,31 @@ reset_secrets = Table(
     Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
     Column("consumed_at", DateTime(timezone=True)),
 )
+cloud_recovery = Table(
+    "directory_cloud_recovery", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("target_id", String(36), nullable=False),
+    Column("cloud_id", String(36), nullable=False),
+    Column("actor_id", String(36), nullable=False),
+    Column("actor_identity", String(73), nullable=False),
+    Column("kind", String(16), nullable=False),
+    Column("fingerprint", String(64), nullable=False),
+    Column("state", String(16), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("next_poll_at", DateTime(timezone=True)),
+    Column("location", Text),
+    Column("secret_enc", LargeBinary),
+    Column("consumed_at", DateTime(timezone=True)),
+    CheckConstraint("kind IN ('password','tap')", name="directory_cloud_recovery_kind"),
+    CheckConstraint("state IN ('processing','pending','succeeded','failed','unknown','expired')",
+                    name="directory_cloud_recovery_state"),
+)
+Index(
+    "directory_cloud_password_active", cloud_recovery.c.target_id, unique=True,
+    postgresql_where=text("kind = 'password' AND state IN ('processing','pending','unknown','expired')"),
+    sqlite_where=text("kind = 'password' AND state IN ('processing','pending','unknown','expired')"),
+)
 audit = Table(
     "directory_audit", metadata,
     Column("id", String(36), primary_key=True),
@@ -80,6 +105,14 @@ audit = Table(
     Column("domain_controller", String(256)),
     Column("self_approval", Boolean, nullable=False, default=False),
 )
+
+
+def expire_cloud_recovery(connection, now):
+    connection.execute(update(cloud_recovery).where(
+        cloud_recovery.c.expires_at <= now).values(secret_enc=None))
+    connection.execute(update(cloud_recovery).where(
+        cloud_recovery.c.expires_at <= now,
+        cloud_recovery.c.state.in_(["processing", "pending"])).values(state="expired"))
 
 
 def ensure_directory_role(connection):

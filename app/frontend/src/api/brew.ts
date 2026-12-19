@@ -10,6 +10,15 @@ export interface BrewContact {
   label: string;
 }
 
+export interface BrewLinked {
+  status: "available" | "presenting" | "retrieved" | "failed" | "expired" | "exhausted";
+  attempts_left: number;
+  provider?: string;
+  qr_code?: string;
+  url?: string;
+  expires_at?: string;
+}
+
 export interface BrewSession {
   stage: BrewStage;
   request_id?: string;
@@ -21,6 +30,7 @@ export interface BrewSession {
   tap_expires_at?: string;
   reason?: string;
   notification_warning?: string;
+  linked?: BrewLinked;
 }
 
 export interface BrewApproval {
@@ -37,6 +47,19 @@ export interface BrewApproval {
   notification_warning?: string;
 }
 
+export interface BrewEnrollment {
+  stage: "preparation";
+  // Display name of the identity verification partner configured on the server.
+  provider: string;
+  account: { oid: string; upn: string; name: string };
+  credential_status: "unknown";
+  capabilities: { kyc_start: false; face_check: false; automatic_tap: false };
+  requirements: {
+    code: "credential_specification" | "integration_contract" | "pricing";
+    status: "unconfirmed";
+  }[];
+}
+
 export class BrewApiError extends Error {
   constructor(message: string, public readonly status: number) {
     super(message);
@@ -46,8 +69,9 @@ export class BrewApiError extends Error {
 export async function brewRequest<T>(
   path: string,
   body?: unknown,
-  approval = false,
+  signedIn = false,
   signal?: AbortSignal,
+  bearer?: string,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) {
@@ -55,13 +79,15 @@ export async function brewRequest<T>(
     headers["X-Brew-Request"] = "1";
   }
   // Public recovery must never attempt to acquire an Entra token.
-  if (approval) {
+  if (signedIn) {
     const token = await acquireApiToken();
     if (!token) {
-      throw new BrewApiError("承認担当者のサインインを確認できません。サインインし直してください。", 401);
+      throw new BrewApiError("サインインを確認できません。サインインし直してください。", 401);
     }
     headers.Authorization = `Bearer ${token}`;
   }
+  // Route C sends a token obtained for this single request; it is never cached here.
+  if (bearer) headers.Authorization = "Bearer " + bearer;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });

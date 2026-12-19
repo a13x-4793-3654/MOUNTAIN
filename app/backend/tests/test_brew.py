@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -29,8 +30,10 @@ from sqlalchemy.pool import StaticPool
 from app.brew import routes
 from app.brew.gateway import Gateway, ProviderError
 from app.brew.schema import HISTORY_COLUMNS, audit, ensure_brew_schema, metadata, rates, workflows
-from app.brew.security import COOKIE_NAME, SECURITY_HEADERS, Secrets, configuration_errors
-from app.brew.service import BrewService, registered_contacts, utcnow
+from app.brew.security import (
+    COOKIE_NAME, SECURITY_HEADERS, Secrets, configuration_errors, idv_partner, linked_configuration_errors,
+)
+from app.brew.service import BrewService, aware, identity_names_match, registered_contacts, utcnow
 from app.config import Settings
 
 TENANT = "11111111-1111-4111-8111-111111111111"
@@ -46,6 +49,20 @@ PROFILE = {"id": APPLICANT, "displayName": "Test Applicant", "givenName": "Test"
            "otherMails": ["backup@example.test"], "mobilePhone": "+81 90 1234 5678",
            "businessPhones": [], "accountEnabled": True}
 TAP = "aB9-+Zx!pass"
+IDENTITY = "77777777-7777-4777-8777-777777777777"
+LINKED_GROUP = "88888888-8888-4888-8888-888888888888"
+LINKED_IDENTITY_GROUP = "99999999-9999-4999-8999-999999999999"
+IDENTITY_PROFILE = {"id": IDENTITY, "displayName": "本人確認用", "givenName": "太郎", "surname": "山田",
+                    "userPrincipalName": "identity@example.test", "mail": None, "otherMails": [],
+                    "mobilePhone": None, "businessPhones": [], "accountEnabled": True}
+CALLBACK_KEY = "k" * 43
+LINKED_SETTINGS = dict(
+    brew_linked_enabled=True, brew_linked_group_id=LINKED_GROUP,
+    brew_linked_identity_group_id=LINKED_IDENTITY_GROUP,
+    brew_vid_authority="did:web:verifier.example.test",
+    brew_vid_callback_url="https://callback.example.test/api/brew/vid/callback",
+    brew_vid_callback_key=CALLBACK_KEY,
+)
 
 
 def config(**changes):
@@ -63,21 +80,49 @@ def config(**changes):
 class FakeGateway:
     def __init__(self):
         self.person = copy.deepcopy(PROFILE)
+        self.identity_person = copy.deepcopy(IDENTITY_PROFILE)
         self.member_allowed = True
+        self.linked_members = set()
+        self.identity_members = {IDENTITY}
+        self.linked_target = IDENTITY
         self.otp_calls = []
         self.mail_calls = []
         self.tap_calls = 0
+        self.tap_targets = []
         self.member_calls = []
+        self.presentation_calls = []
         self.fail_otp = False
         self.fail_mail = False
         self.fail_tap = False
+        self.fail_presentation = False
+        self.fail_linked_lookup = False
 
     def profile(self, identity):
+        if identity == IDENTITY:
+            return copy.deepcopy(self.identity_person)
         return copy.deepcopy(self.person)
 
     def member(self, oid, group):
         self.member_calls.append((oid, group))
+        if group == LINKED_GROUP:
+            return oid in self.linked_members
+        if group == LINKED_IDENTITY_GROUP:
+            return oid in self.identity_members
         return self.member_allowed
+
+    def linked_identity(self, oid):
+        if self.fail_linked_lookup:
+            raise ProviderError("graph_linked_identity")
+        return self.linked_target
+
+    def create_presentation(self, state):
+        self.presentation_calls.append(state)
+        if self.fail_presentation:
+            raise ProviderError("verified_id_request")
+        return {"request_id": f"request-{len(self.presentation_calls)}-0000",
+                "url": "openid-vc://?request_uri=https://verifiedid.example.test/request",
+                "qr_code": "data:image/png;base64,iVBORw0KGgo=",
+                "expires_at": utcnow() + timedelta(minutes=5)}
 
     def otp(self, contact, code, expiry):
         self.otp_calls.append((copy.deepcopy(contact), code, expiry))
@@ -91,6 +136,7 @@ class FakeGateway:
 
     def create_tap(self, oid):
         self.tap_calls += 1
+        self.tap_targets.append(oid)
         if self.fail_tap:
             raise ProviderError("graph_tap")
         return TAP, utcnow() + timedelta(minutes=10)
@@ -190,8 +236,12 @@ class FlowTests(FlowFixture, unittest.TestCase):
 
     def test_mismatch_and_ineligible_do_not_reveal_profile(self):
         for changes, names in (({}, ("Wrong", "Applicant")), ({"accountEnabled": False}, ("Test", "Applicant")),
-                               ({"userPrincipalName": "different@example.test"}, ("Test", "Applicant"))):
+                               ({"userPrincipalName": "different@example.test"}, ("Test", "Applicant")),
+                               ({}, ("", "Applicant")), ({}, ("Test", "")),
+                               ({"givenName": None}, ("Test", "Applicant")),
+                               ({"givenName": None, "surname": None}, ("", ""))):
             with self.subTest(changes=changes, names=names):
+                self.clear_rates()
                 self.gateway.person = {**PROFILE, **changes}
                 with self.assertRaises(HTTPException) as caught:
                     self.service.start(None, self.ip, "applicant@example.test", *names)
@@ -203,6 +253,22 @@ class FlowTests(FlowFixture, unittest.TestCase):
             self.start()
         with self.engine.begin() as cn:
             self.assertEqual(cn.execute(select(workflows)).all(), [])
+
+    def clear_rates(self):
+        with self.engine.begin() as cn:
+            cn.execute(rates.delete())
+
+    def test_unregistered_name_part_can_be_left_blank(self):
+        # AD keeps a space for an unused name part; Entra returns null or whitespace.
+        for registered in (None, "", " ", "\u3000"):
+            for entered in ("", " ", "\u3000"):
+                with self.subTest(registered=registered, entered=entered):
+                    self.clear_rates()
+                    self.gateway.person = {**PROFILE, "givenName": registered}
+                    result, token = self.service.start(None, self.ip, "applicant@example.test", entered, " Applicant ")
+                    self.assertEqual(result["stage"], "contact")
+                    self.service.reset(token, self.ip)
+        self.gateway.person = copy.deepcopy(PROFILE)
 
     def test_contacts_come_only_from_registered_registry(self):
         result, token = self.start()
@@ -216,6 +282,70 @@ class FlowTests(FlowFixture, unittest.TestCase):
         self.assertEqual(self.gateway.otp_calls[0][0]["value"], "backup@example.test")
         self.assertIsNotNone(self.row()["otp_hash"])
         self.assertNotIn(self.gateway.otp_calls[0][1], self.row()["otp_hash"])
+
+    def test_start_excludes_upn_email_from_both_mail_fields(self):
+        self.gateway.person["mail"] = " Applicant@Example.Test "
+        self.gateway.person["otherMails"] = ["APPLICANT@EXAMPLE.TEST", "backup@example.test"]
+        result, token = self.start()
+        self.assertEqual([item["label"] for item in result["contacts"]], ["b***@example.test"])
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.assertEqual(self.gateway.otp_calls[0][0]["value"], "backup@example.test")
+
+    def test_upn_email_only_does_not_create_recovery_session(self):
+        self.gateway.person.update(mail=PROFILE["userPrincipalName"],
+                                   otherMails=[" APPLICANT@EXAMPLE.TEST "])
+        with self.assertRaises(HTTPException) as caught:
+            self.start()
+        self.assertEqual(caught.exception.status_code, 400)
+        with self.engine.begin() as cn:
+            self.assertEqual(cn.execute(select(workflows)).all(), [])
+
+    def test_legacy_upn_email_and_issued_code_are_invalidated_without_resetting_limits(self):
+        result, token = self.start()
+        profile = self.service.secrets.decrypt(self.row()["profile_enc"])
+        hidden = {"id": "legacy-upn-contact", "kind": "email", "label": "a***@example.test",
+                  "value": " APPLICANT@EXAMPLE.TEST "}
+        profile["contacts"].insert(0, hidden)
+        self.change(profile_enc=self.service.secrets.encrypt(profile), stage="verify",
+                    contact_id=hidden["id"], otp_attempts=2, send_count=1,
+                    last_sent_at=utcnow() - timedelta(seconds=61),
+                    otp_hash=self.service.secrets.digest("otp", self.row()["id"] + ":123456"),
+                    otp_expires_at=utcnow() + timedelta(minutes=5))
+        restarted = BrewService(self.engine, self.cfg, self.gateway)
+        refreshed = restarted.session(token)
+        self.assertEqual(refreshed["stage"], "contact")
+        self.assertEqual(refreshed["contacts"], result["contacts"])
+        self.assertIn("UPN", refreshed["reason"])
+        self.assertNotIn("contact_label", refreshed)
+        self.assertNotIn("otp_expires_at", refreshed)
+        self.assertIsNone(self.row()["otp_hash"])
+        self.assertEqual(self.row()["send_count"], 1)
+        self.assertEqual(self.row()["otp_attempts"], 2)
+        self.assertEqual(restarted.verify(token, self.ip, "123456")["stage"], "contact")
+        with self.assertRaises(HTTPException) as caught:
+            restarted.send_code(token, self.ip, hidden["id"])
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(self.gateway.otp_calls, [])
+        restarted.send_code(token, self.ip, result["contacts"][0]["id"])
+        self.assertEqual(self.row()["send_count"], 2)
+        self.assertEqual(self.gateway.otp_calls[0][0]["value"], "registered@example.test")
+        with self.engine.begin() as cn:
+            events = cn.execute(select(audit).where(audit.c.event == "contact_policy_updated")).all()
+        self.assertEqual(len(events), 1)
+
+    def test_legacy_policy_update_preserves_allowed_contact_code_and_ids(self):
+        result, token = self.start()
+        self.service.send_code(token, self.ip, result["contacts"][0]["id"])
+        before = self.row()
+        profile = self.service.secrets.decrypt(before["profile_enc"])
+        profile["contacts"].append({"id": "legacy-upn-contact", "kind": "email",
+                                    "label": "a***@example.test", "value": PROFILE["userPrincipalName"]})
+        self.change(profile_enc=self.service.secrets.encrypt(profile))
+        refreshed = self.service.session(token)
+        self.assertEqual(refreshed["stage"], "verify")
+        self.assertEqual(refreshed["contacts"], result["contacts"])
+        self.assertEqual(self.row()["otp_hash"], before["otp_hash"])
+        self.assertEqual(self.service.verify(token, self.ip, self.gateway.otp_calls[0][1])["stage"], "pending")
 
     def test_five_incorrect_attempts_lock_only_workflow(self):
         result, token = self.start()
@@ -591,7 +721,7 @@ class FlowTests(FlowFixture, unittest.TestCase):
         self.assertEqual(caught.exception.status_code, 404)
 
 
-class RouteTests(FlowFixture, unittest.TestCase):
+class RouteFixture(FlowFixture):
     def setUp(self):
         super().setUp()
         self.settings_patch = patch.object(routes, "settings", self.cfg)
@@ -611,6 +741,8 @@ class RouteTests(FlowFixture, unittest.TestCase):
         self.settings_patch.stop()
         super().tearDown()
 
+
+class RouteTests(RouteFixture, unittest.TestCase):
     def test_cookie_flags_and_no_store_all_responses(self):
         response = self.client.post("/api/brew/start", headers=self.headers,
                                     json={"upn": PROFILE["userPrincipalName"], "given_name": "Test", "surname": "Applicant"})
@@ -629,6 +761,18 @@ class RouteTests(FlowFixture, unittest.TestCase):
             for key, value in SECURITY_HEADERS.items():
                 self.assertEqual(response.headers[key], value)
             self.assertNotIn("secret-invalid", response.text)
+
+    def test_start_accepts_one_blank_name_part_but_not_both(self):
+        self.gateway.person = {**PROFILE, "givenName": None}
+        blank = self.client.post("/api/brew/start", headers=self.headers,
+                                 json={"upn": PROFILE["userPrincipalName"], "given_name": " ", "surname": "\u3000"})
+        self.assertEqual(blank.status_code, 422)
+        self.assertNotIn(PROFILE["userPrincipalName"], blank.text)
+        self.assertEqual(self.gateway.member_calls, [])
+        response = self.client.post("/api/brew/start", headers=self.headers,
+                                    json={"upn": PROFILE["userPrincipalName"], "given_name": "", "surname": "Applicant"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["stage"], "contact")
 
     def test_absent_session_and_no_id_only_public_endpoint(self):
         self.assertEqual(self.client.get("/api/brew/session").json(), {"stage": "start"})
@@ -678,22 +822,25 @@ class RouteTests(FlowFixture, unittest.TestCase):
         jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
         jwk["kid"] = "brew-unit-test"
         now = utcnow()
-        claims = {**self.payload, "aud": CLIENT_ID, "iss": f"https://login.microsoftonline.com/{TENANT}/v2.0",
-                  "iat": now, "exp": now + timedelta(minutes=5)}
+        self.cfg.brew_enrollment_enabled = True
+        wrong_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         with patch.object(auth, "settings", self.cfg), patch.object(auth, "_get_jwks", return_value={"keys": [jwk]}):
-            good = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
-            response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + good})
-            self.assertEqual(response.status_code, 200)
-            for changed in ({"aud": "wrong-audience"}, {"iss": "https://evil.example.test"},
-                            {"exp": now - timedelta(minutes=1)}):
-                token = jwt.encode({**claims, **changed}, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
-                response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + token})
+            for path, oid in (("/api/brew/approvals", APPROVER), ("/api/brew/enrollment", APPLICANT)):
+                claims = {**self.payload, "oid": oid, "aud": CLIENT_ID,
+                          "iss": f"https://login.microsoftonline.com/{TENANT}/v2.0",
+                          "iat": now, "exp": now + timedelta(minutes=5)}
+                good = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+                response = self.client.get(path, headers={"Authorization": "Bearer " + good})
+                self.assertEqual(response.status_code, 200)
+                for changed in ({"aud": "wrong-audience"}, {"iss": "https://evil.example.test"},
+                                {"exp": now - timedelta(minutes=1)}):
+                    token = jwt.encode({**claims, **changed}, key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+                    response = self.client.get(path, headers={"Authorization": "Bearer " + token})
+                    self.assertEqual(response.status_code, 401)
+                token = jwt.encode(claims, wrong_key, algorithm="RS256", headers={"kid": "brew-unit-test"})
+                response = self.client.get(path, headers={"Authorization": "Bearer " + token})
                 self.assertEqual(response.status_code, 401)
-            wrong_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-            token = jwt.encode(claims, wrong_key, algorithm="RS256", headers={"kid": "brew-unit-test"})
-            response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer " + token})
-            self.assertEqual(response.status_code, 401)
-        self.assertEqual(len(self.gateway.member_calls), 1)
+        self.assertEqual(self.gateway.member_calls, [(APPROVER, APPROVER_GROUP), (APPLICANT, IDENTITY_GROUP)])
 
     def test_approver_membership_has_no_admin_or_group_claim_bypass(self):
         self.gateway.member_allowed = False
@@ -780,9 +927,163 @@ class RouteTests(FlowFixture, unittest.TestCase):
         self.assertEqual(observed, ["192.0.2.45", "198.51.100.25", "10.23.1.5"])
 
 
+class EnrollmentRouteTests(RouteFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.brew_enrollment_enabled = True
+        self.payload = {**self.payload, "oid": APPLICANT}
+
+    def enrollment(self, **kwargs):
+        with patch.object(routes, "_verify_token", return_value=self.payload):
+            return self.client.get("/api/brew/enrollment",
+                                   headers={"Authorization": "Bearer enrollment-test-token"}, **kwargs)
+
+    def test_preparation_status_is_read_only_and_never_asserts_credential_registration(self):
+        with patch.object(self.engine, "connect", side_effect=AssertionError("No portal persistence")), \
+                patch.object(self.gateway, "profile", wraps=self.gateway.profile) as profile:
+            response = self.enrollment(params={
+                "oid": APPROVER, "upn": ACTOR["upn"], "credential_status": "verified", "provider": "1Kosmos",
+            })
+        self.assertEqual(response.status_code, 200)
+        profile.assert_called_once_with(APPLICANT)
+        self.assertEqual(response.json(), {
+            "stage": "preparation", "provider": "AU10TIX",
+            "account": {"oid": APPLICANT, "upn": PROFILE["userPrincipalName"], "name": PROFILE["displayName"]},
+            "credential_status": "unknown",
+            "capabilities": {"kyc_start": False, "face_check": False, "automatic_tap": False},
+            "requirements": [
+                {"code": "credential_specification", "status": "unconfirmed"},
+                {"code": "integration_contract", "status": "unconfirmed"},
+                {"code": "pricing", "status": "unconfirmed"},
+            ],
+        })
+        for key, value in SECURITY_HEADERS.items():
+            self.assertEqual(response.headers[key], value)
+        for value in (PROFILE["mail"], PROFILE["mobilePhone"], TAP):
+            self.assertNotIn(value, response.text)
+        self.assertNotIn("set-cookie", response.headers)
+        self.assertEqual(self.gateway.member_calls, [(APPLICANT, IDENTITY_GROUP)])
+        self.assert_no_portal_writes()
+
+    def test_preparation_status_names_the_configured_identity_verification_partner(self):
+        self.cfg.brew_vid_accepted_issuer = "did:web:identity.1kosmos.net"
+        response = self.enrollment(params={"provider": "AU10TIX"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["provider"], "1Kosmos")
+
+    def assert_no_portal_writes(self):
+        self.assertEqual(self.gateway.otp_calls, [])
+        self.assertEqual(self.gateway.mail_calls, [])
+        self.assertEqual(self.gateway.tap_calls, 0)
+        with self.engine.connect() as cn:
+            for table in (workflows, audit, rates):
+                self.assertEqual(cn.execute(select(table)).all(), [])
+
+    def test_flag_and_existing_brew_configuration_fail_closed_before_graph_reads(self):
+        for change in ({"brew_enrollment_enabled": False}, {"brew_enabled": False},
+                       {"auth_mode": "dev"}, {"brew_secret_key": ""}, {"brew_identity_group_id": ""}):
+            with self.subTest(change=change), patch.object(
+                    routes, "settings", self.cfg.model_copy(update=change)), \
+                    patch.object(self.gateway, "profile") as profile:
+                response = self.enrollment()
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                profile.assert_not_called()
+        self.assertEqual(self.gateway.member_calls, [])
+        self.assert_no_portal_writes()
+
+    def test_bearer_authentication_cannot_be_replaced_by_recovery_cookie(self):
+        self.client.cookies.set(COOKIE_NAME, "not-a-user-identity")
+        for authorization in ("", "Basic enrollment-test-token", "Bearer"):
+            response = self.client.get("/api/brew/enrollment", headers={"Authorization": authorization})
+            self.assertEqual(response.status_code, 401)
+        with patch.object(routes, "_verify_token", side_effect=HTTPException(401, "認証の有効期限が切れています。")):
+            response = self.client.get("/api/brew/enrollment", headers={"Authorization": "Bearer expired"})
+            self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.gateway.member_calls, [])
+
+    def test_same_tenant_delegated_user_claims_are_required(self):
+        for change in ({"tid": str(uuid4())}, {"oid": "not-an-object-id"}, {"oid": None},
+                       {"tid": None}, {"scp": "other"}, {"scp": None},
+                       {"scp": ["access_as_user"]}, {"idtyp": "app"}, {"name": {"invalid": "claim"}}):
+            with self.subTest(change=change), patch.object(
+                    routes, "_verify_token", return_value={**self.payload, **change}):
+                response = self.client.get("/api/brew/enrollment", headers={"Authorization": "Bearer invalid"})
+                self.assertIn(response.status_code, (401, 403))
+                self.assertNotIn("account", response.json())
+                self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(self.gateway.member_calls, [])
+
+    def test_recovery_group_is_fresh_and_does_not_grant_approval_or_business_access(self):
+        self.payload.update(roles=["admin"], groups=[IDENTITY_GROUP, APPROVER_GROUP])
+        with patch.object(self.gateway, "member", side_effect=lambda oid, group: group == IDENTITY_GROUP):
+            self.assertEqual(self.enrollment().status_code, 200)
+            with patch.object(routes, "_verify_token", return_value=self.payload):
+                response = self.client.get("/api/brew/approvals", headers={"Authorization": "Bearer applicant"})
+            self.assertEqual(response.status_code, 403)
+        self.gateway.member_allowed = False
+        with patch.object(self.gateway, "profile") as profile:
+            response = self.enrollment()
+            self.assertEqual(response.status_code, 403)
+            profile.assert_not_called()
+        self.assert_no_portal_writes()
+
+    def test_disabled_deleted_and_mismatched_graph_accounts_are_not_shown(self):
+        for person in (None, {**PROFILE, "accountEnabled": False},
+                       {**PROFILE, "accountEnabled": None}, {**PROFILE, "id": APPROVER}):
+            with self.subTest(person=person):
+                self.gateway.person = person
+                response = self.enrollment()
+                self.assertEqual(response.status_code, 403)
+                self.assertNotIn(PROFILE["userPrincipalName"], response.text)
+        self.assert_no_portal_writes()
+
+    def test_membership_and_profile_failures_are_explicit_sanitized_and_not_cached(self):
+        for method in ("member", "profile"):
+            with self.subTest(method=method), patch.object(
+                    self.gateway, method, side_effect=ProviderError("graph_" + method)):
+                with self.assertLogs("mountain.brew", level="WARNING"):
+                    response = self.enrollment()
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertNotIn("graph_", response.text)
+        self.assert_no_portal_writes()
+
+    def test_no_write_or_callback_can_enable_paid_operations(self):
+        for path in ("/api/brew/enrollment", "/api/brew/enrollment/start",
+                     "/api/brew/enrollment/verify", "/api/brew/enrollment/callback"):
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                with self.subTest(path=path, method=method):
+                    response = self.client.request(method, path, headers={
+                        **self.headers, "Authorization": "Bearer enrollment-test-token",
+                    }, json={"credential_status": "verified", "kyc_start": True,
+                             "face_check": True, "automatic_tap": True})
+                    self.assertIn(response.status_code, (404, 405))
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assert_no_portal_writes()
+
+    def test_cross_origin_reads_are_denied(self):
+        response = self.client.get("/api/brew/enrollment", headers={
+            "Authorization": "Bearer enrollment-test-token", "Origin": "https://evil.example.test",
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(self.gateway.member_calls, [])
+
+    def test_portal_does_not_change_existing_contact_verification_or_issue_tap(self):
+        request_id, token = self.pending()
+        before = self.row(request_id)
+        self.client.cookies.set(COOKIE_NAME, token)
+        self.assertEqual(self.enrollment().status_code, 200)
+        self.assertEqual(self.row(request_id), before)
+        self.assertEqual(self.service.session(token)["stage"], "pending")
+        self.assertEqual(self.gateway.tap_calls, 0)
+
+
 class ConfigAndGatewayTests(unittest.TestCase):
     def test_default_disabled_and_required_configuration(self):
         self.assertFalse(Settings(_env_file=None).brew_enabled)
+        self.assertFalse(Settings(_env_file=None).brew_enrollment_enabled)
         self.assertFalse(Settings(_env_file=None).brew_allow_shared_auth_app)
         self.assertEqual(configuration_errors(config()), [])
         for field, value in (("brew_secret_key", ""), ("brew_secret_key", "x" * 32),
@@ -801,6 +1102,21 @@ class ConfigAndGatewayTests(unittest.TestCase):
         self.assertTrue(configuration_errors(config(brew_approver_group_id=IDENTITY_GROUP)))
         self.assertTrue(configuration_errors(config(entra_group_admins=APPROVER_GROUP)))
         self.assertTrue(configuration_errors(config(entra_spa_client_id=CLIENT_ID)))
+
+    def test_public_config_exposes_only_the_portal_flag_not_provider_capabilities_or_secrets(self):
+        from app import main
+        for enabled, brew_enabled, auth_mode in (
+                (True, True, "entra"), (False, True, "entra"), (True, False, "entra"),
+                (True, True, "dev")):
+            cfg = config(brew_enrollment_enabled=enabled, brew_enabled=brew_enabled, auth_mode=auth_mode)
+            with self.subTest(enabled=enabled, brew_enabled=brew_enabled, auth_mode=auth_mode), \
+                    patch.object(main, "settings", cfg):
+                result = main.public_config()
+                self.assertEqual(result["brew"], {
+                    "enrollment_enabled": enabled and brew_enabled and auth_mode == "entra",
+                })
+                self.assertNotIn(cfg.brew_graph_client_secret, json.dumps(result))
+                self.assertNotIn(cfg.brew_secret_key, json.dumps(result))
 
     def test_shared_auth_app_requires_explicit_opt_in_and_matching_api(self):
         self.assertEqual(configuration_errors(config(
@@ -837,6 +1153,21 @@ class ConfigAndGatewayTests(unittest.TestCase):
         phone = next(item for item in contacts if item["kind"] == "phone")
         self.assertEqual(phone["label"], "***5678")
         self.assertFalse(any(item["kind"] == "phone" for item in registered_contacts(PROFILE, False)))
+
+    def test_upn_email_filter_preserves_distinct_addresses_and_registered_phones(self):
+        profile = {**PROFILE, "userPrincipalName": " Applicant@Example.Test ",
+                   "mail": "applicant@example.test",
+                   "otherMails": ["APPLICANT@EXAMPLE.TEST", "backup@example.test",
+                                  " BACKUP@example.test ", "applicant+backup@example.test"],
+                   "businessPhones": ["03-1234-5678"],
+                   "otherTelephone": ["03-1111-2222"], "otherMobile": ["090-1111-2222"]}
+        contacts = registered_contacts(profile, True)
+        self.assertEqual([item["value"] for item in contacts], [
+            "backup@example.test", "applicant+backup@example.test",
+            PROFILE["mobilePhone"], "03-1234-5678",
+        ])
+        self.assertEqual([item["kind"] for item in contacts], ["email", "email", "phone", "phone"])
+        self.assertEqual(len({item["id"] for item in contacts}), len(contacts))
 
     def test_graph_and_pbx_wire_contracts_without_network(self):
         cfg = config(brew_freepbx_api_url="https://pbx.example.test/api.php",
@@ -1051,6 +1382,459 @@ class PostgreSQLConcurrencyTests(unittest.TestCase):
         self.assertEqual([result["stage"] for result in results], ["locked", "locked"])
         with self.engine.begin() as cn:
             self.assertEqual(cn.execute(select(workflows.c.otp_attempts)).scalar_one(), 5)
+
+
+def verified_callback(state, request_id, **changes):
+    item = {"issuer": "did:web:www.au10tix-vid.com", "type": ["VerifiableCredential", "VerifiedIdentity"],
+            "claims": {"firstName": "太郎", "lastName": "山田", "fullName": "山田 太郎", "photo": "iVBORw0KGgo"},
+            "credentialState": {"revocationStatus": "VALID"},
+            "faceCheck": {"matchConfidenceScore": 91.5, "sourcePhotoQuality": "HIGH"},
+            "expirationDate": (utcnow() + timedelta(days=30)).isoformat().replace("+00:00", "Z")}
+    item.update(changes)
+    return {"requestId": request_id, "requestStatus": "presentation_verified", "state": state,
+            "subject": "did:ion:holder", "verifiedCredentialsData": [item]}
+
+
+class LinkedFixture(FlowFixture):
+    def setUp(self):
+        super().setUp()
+        self.reset_state()
+
+    def reset_state(self):
+        self.gateway = FakeGateway()
+        self.gateway.linked_members = {APPLICANT}
+        self.cfg = config(**LINKED_SETTINGS)
+        self.service = BrewService(self.engine, self.cfg, self.gateway)
+        self.actor = {"oid": IDENTITY, "upn": IDENTITY_PROFILE["userPrincipalName"], "name": "本人確認用",
+                      "iat": int(time.time())}
+        with self.engine.begin() as cn:
+            for table in (workflows, audit, rates):
+                cn.execute(table.delete())
+
+    def presenting(self):
+        _, token = self.start()
+        result = self.service.linked_sign_in(token, self.ip, self.actor)
+        self.assertEqual(result["linked"]["status"], "presenting")
+        return token, self.gateway.presentation_calls[-1], f"request-{len(self.gateway.presentation_calls)}-0000"
+
+    def events(self):
+        with self.engine.begin() as cn:
+            return [row.event for row in cn.execute(select(audit.c.event).order_by(audit.c.created_at))]
+
+
+class LinkedFlowTests(LinkedFixture, unittest.TestCase):
+    def test_linked_account_offers_identity_verification_alongside_route_b(self):
+        result, _ = self.start()
+        self.assertEqual(result["linked"], {"status": "available", "attempts_left": 3, "provider": "AU10TIX"})
+        self.assertTrue(result["contacts"])
+        self.assertNotIn(IDENTITY, json.dumps(result, default=str))
+        self.assertNotIn(IDENTITY_PROFILE["userPrincipalName"], json.dumps(result, default=str))
+
+    def test_route_c_is_offered_only_for_a_valid_group_link_and_settings(self):
+        cases = (
+            ("outside linked group", lambda: setattr(self.gateway, "linked_members", set()), {}),
+            ("no attribute", lambda: setattr(self.gateway, "linked_target", None), {}),
+            ("self link", lambda: setattr(self.gateway, "linked_target", APPLICANT), {}),
+            ("lookup failure", lambda: setattr(self.gateway, "fail_linked_lookup", True), {}),
+            ("disabled", lambda: None, {"brew_linked_enabled": False}),
+            ("callback path", lambda: None, {"brew_vid_callback_url": "https://callback.example.test/other"}),
+            ("reused group", lambda: None, {"brew_linked_group_id": IDENTITY_GROUP}),
+        )
+        for label, arrange, changes in cases:
+            with self.subTest(label):
+                self.reset_state()
+                self.service = BrewService(self.engine, config(**{**LINKED_SETTINGS, **changes}), self.gateway)
+                arrange()
+                result, _ = self.start()
+                self.assertEqual(result["stage"], "contact")
+                self.assertNotIn("linked", result)
+                self.assertTrue(result["contacts"])
+
+    def test_linked_account_without_contacts_can_use_only_route_c(self):
+        unreachable = {**PROFILE, "mail": None, "otherMails": [], "mobilePhone": None, "businessPhones": []}
+        self.gateway.person = unreachable
+        result, _ = self.start()
+        self.assertEqual(result["contacts"], [])
+        self.assertEqual(result["linked"]["status"], "available")
+        self.reset_state()
+        self.gateway.person = unreachable
+        self.gateway.linked_members = set()
+        with self.assertRaises(HTTPException) as caught:
+            self.start()
+        self.assertEqual(caught.exception.status_code, 400)
+
+    def test_sign_in_starts_one_bounded_presentation(self):
+        token, state, request_id = self.presenting()
+        linked = self.service.session(token)["linked"]
+        self.assertEqual(linked["status"], "presenting")
+        self.assertEqual(linked["attempts_left"], 2)
+        self.assertTrue(linked["qr_code"].startswith("data:image/png;base64,"))
+        self.assertTrue(linked["url"].startswith("openid-vc://"))
+        row = self.row()
+        self.assertEqual(row["presentation_state"], self.service.secrets.digest("vid-state", state))
+        self.assertEqual(row["presentation_request_id"], request_id)
+        self.assertNotIn(b"openid-vc", row["presentation_enc"])
+        self.assertNotIn(IDENTITY_PROFILE["userPrincipalName"].encode(), row["profile_enc"])
+        self.assertGreater(aware(row["expires_at"]), utcnow() + timedelta(minutes=14))
+        # A repeated sign-in while presenting never creates another chargeable request.
+        self.assertEqual(self.service.linked_sign_in(token, self.ip, self.actor)["linked"]["status"], "presenting")
+        self.assertEqual(len(self.gateway.presentation_calls), 1)
+        self.assertEqual(self.events()[-2:], ["linked_signed_in", "presentation_requested"])
+
+    def test_sign_in_rejects_other_stale_or_ineligible_identity_accounts(self):
+        cases = (
+            ("other account", {"oid": APPROVER}, lambda: None, 403),
+            ("stale sign-in", {"iat": int(time.time()) - 3600}, lambda: None, 401),
+            ("missing sign-in time", {"iat": None}, lambda: None, 401),
+            ("identity disabled", {}, lambda: self.gateway.identity_person.update(accountEnabled=False), 403),
+            ("identity outside its group", {}, lambda: setattr(self.gateway, "identity_members", set()), 403),
+            ("identity without surname", {}, lambda: self.gateway.identity_person.update(surname=" "), 403),
+            ("business account unlinked", {}, lambda: setattr(self.gateway, "linked_members", set()), 403),
+            ("link changed", {}, lambda: setattr(self.gateway, "linked_target", APPROVER), 403),
+        )
+        for label, change, arrange, status in cases:
+            with self.subTest(label):
+                self.reset_state()
+                _, token = self.start()
+                arrange()
+                with self.assertRaises(HTTPException) as caught:
+                    self.service.linked_sign_in(token, self.ip, {**self.actor, **change})
+                self.assertEqual(caught.exception.status_code, status)
+                self.assertEqual(self.gateway.presentation_calls, [])
+                self.assertEqual(self.service.session(token)["linked"]["status"], "available")
+
+    def test_presentation_request_failures_are_bounded(self):
+        self.gateway.fail_presentation = True
+        _, token = self.start()
+        for _ in range(3):
+            with self.assertRaises(HTTPException) as caught:
+                self.service.linked_sign_in(token, self.ip, self.actor)
+            self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(self.service.session(token)["linked"], {"status": "exhausted", "attempts_left": 0, "provider": "AU10TIX"})
+        with self.assertRaises(HTTPException) as caught:
+            self.service.linked_sign_in(token, self.ip, self.actor)
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertEqual(len(self.gateway.presentation_calls), 3)
+
+    def test_verified_presentation_issues_tap_for_the_business_account_without_approval(self):
+        token, state, request_id = self.presenting()
+        retrieved = {"requestId": request_id, "requestStatus": "request_retrieved", "state": state}
+        self.assertIsNone(self.service.presentation_callback(retrieved))
+        self.assertEqual(self.service.session(token)["linked"]["status"], "retrieved")
+        workflow = self.service.presentation_callback(verified_callback(state, request_id))
+        self.assertEqual(self.row()["stage"], "issuing")
+        self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id)))
+        self.service.issue_linked(workflow)
+        self.service.issue_linked(workflow)
+        session = self.service.session(token)
+        self.assertEqual(session["stage"], "approved")
+        self.assertEqual(session["tap"], TAP)
+        self.assertEqual(self.gateway.tap_targets, [APPLICANT])
+        item = self.service.approvals()["items"][0]
+        self.assertEqual((item["stage"], item["approver_name"], item["contact_label"]),
+                         ("approved", "自動発行（本人確認用アカウント）", "本人確認用アカウント（Verified ID・Face Check）"))
+        bodies = [body for _, _, body in self.gateway.mail_calls]
+        self.assertTrue(any("Verified ID による本人確認が完了" in body for body in bodies))
+        self.assertTrue(all(TAP not in body for body in bodies))
+        for event in ("presentation_retrieved", "linked_verified", "approved", "linked_issued_notification_sent"):
+            self.assertIn(event, self.events())
+        row = self.row()
+        self.assertIsNone(row["presentation_state"])
+        self.assertIsNone(row["presentation_enc"])
+        self.assertEqual(row["approver_oid"], IDENTITY)
+
+    def test_unacceptable_presentations_are_rejected_and_can_be_retried(self):
+        cases = {
+            "issuer": {"issuer": "did:web:other.example.test"},
+            "type": {"type": ["VerifiableCredential", "VerifiedEmployee"]},
+            "revoked": {"credentialState": {"revocationStatus": "REVOKED"}},
+            "low face score": {"faceCheck": {"matchConfidenceScore": 50}},
+            "missing face check": {"faceCheck": None},
+            "expired credential": {"expirationDate": "2020-01-01T00:00:00Z"},
+            "other person": {"claims": {"firstName": "花子", "lastName": "佐藤"}},
+        }
+        for label, change in cases.items():
+            with self.subTest(label):
+                self.reset_state()
+                token, state, request_id = self.presenting()
+                self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id, **change)))
+                session = self.service.session(token)
+                self.assertEqual(session["stage"], "contact")
+                self.assertEqual(session["linked"], {"status": "failed", "attempts_left": 2, "provider": "AU10TIX"})
+                self.assertIn("Verified ID の確認に失敗しました", session["reason"])
+                self.assertIn("AU10TIX の Verified ID", session["reason"])
+                self.assertEqual(self.gateway.tap_calls, 0)
+        self.reset_state()
+        token, state, request_id = self.presenting()
+        body = verified_callback(state, request_id)
+        body["verifiedCredentialsData"] *= 2
+        self.assertIsNone(self.service.presentation_callback(body))
+        self.assertEqual(self.service.session(token)["linked"]["status"], "failed")
+        result = self.service.linked_sign_in(token, self.ip, self.actor)
+        self.assertEqual(result["linked"]["status"], "presenting")
+        self.assertEqual(len(set(self.gateway.presentation_calls)), 2)
+        error = {"requestId": "request-2-0000", "requestStatus": "presentation_error",
+                 "state": self.gateway.presentation_calls[-1], "error": {"code": "claimValidationError"}}
+        self.assertIsNone(self.service.presentation_callback(error))
+        self.assertEqual(self.service.session(token)["linked"], {"status": "failed", "attempts_left": 1, "provider": "AU10TIX"})
+
+    def test_callbacks_for_unknown_state_or_request_are_ignored(self):
+        token, state, request_id = self.presenting()
+        for body in (verified_callback("unknown-state-" * 3, request_id), verified_callback(state, "request-9-0000"),
+                     {"requestStatus": "presentation_verified"},
+                     {"state": state, "requestId": request_id, "requestStatus": "unexpected"}):
+            self.assertIsNone(self.service.presentation_callback(body))
+        self.assertEqual(self.service.session(token)["linked"]["status"], "presenting")
+        self.assertEqual(self.row()["stage"], "contact")
+
+    def test_expired_presentation_can_be_restarted_and_late_results_are_ignored(self):
+        token, state, request_id = self.presenting()
+        self.change(presentation_expires_at=utcnow() - timedelta(seconds=1))
+        self.assertEqual(self.service.session(token)["linked"], {"status": "expired", "attempts_left": 2, "provider": "AU10TIX"})
+        self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id)))
+        self.assertEqual(self.service.linked_sign_in(token, self.ip, self.actor)["linked"]["status"], "presenting")
+
+    def test_issuance_revalidates_the_link_and_identity_account(self):
+        for label, arrange in (("identity outside its group", lambda: setattr(self.gateway, "identity_members", set())),
+                               ("link changed", lambda: setattr(self.gateway, "linked_target", APPROVER)),
+                               ("business account unlinked", lambda: setattr(self.gateway, "linked_members", set()))):
+            with self.subTest(label):
+                self.reset_state()
+                token, state, request_id = self.presenting()
+                workflow = self.service.presentation_callback(verified_callback(state, request_id))
+                arrange()
+                self.service.issue_linked(workflow)
+                self.assertEqual(self.service.session(token)["stage"], "failed")
+                self.assertEqual(self.gateway.tap_calls, 0)
+
+    def test_route_b_still_works_for_a_linked_account(self):
+        request_id, token = self.pending()
+        approval = self.service.decision(request_id, "approve", "", ACTOR)
+        self.assertEqual(approval["stage"], "approved")
+        self.assertEqual(self.service.session(token)["tap"], TAP)
+
+    def test_leaving_route_c_closes_its_request_and_ignores_late_results(self):
+        token, state, request_id = self.presenting()
+        result = self.service.send_code(token, self.ip, self.service.session(token)["contacts"][0]["id"])
+        self.assertEqual(result["stage"], "verify")
+        self.service.verify(token, self.ip, self.gateway.otp_calls[-1][1])
+        row = self.row()
+        self.assertEqual((row["stage"], row["linked_status"], row["presentation_state"]), ("pending", "closed", None))
+        self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id)))
+        self.assertEqual(self.gateway.tap_calls, 0)
+        self.reset_state()
+        token, state, request_id = self.presenting()
+        self.service.reset(token, self.ip)
+        row = self.row()
+        self.assertEqual((row["stage"], row["linked_status"], row["presentation_state"]), ("expired", "closed", None))
+        self.assertIsNone(self.service.presentation_callback(verified_callback(state, request_id)))
+        # An abandoned presentation never keeps matching the periodic cleanup.
+        self.change(expires_at=utcnow() - timedelta(minutes=1), presentation_expires_at=utcnow() - timedelta(minutes=1))
+        for _ in range(3):
+            self.service.sweep()
+        self.assertEqual(self.events().count("presentation_expired"), 0)
+        self.assertEqual(self.row()["linked_status"], "closed")
+
+
+class IdentityNameMatchTests(unittest.TestCase):
+    def test_accepts_order_width_and_full_name_variants(self):
+        for given, surname, claims in (
+            ("太郎", "山田", {"firstName": "太郎", "lastName": "山田"}),
+            ("太郎", "山田", {"firstName": "山田", "lastName": "太郎"}),
+            ("TARO", "YAMADA", {"firstName": "Taro", "lastName": "Yamada"}),
+            ("Taro", "Yamada", {"firstName": "ＴＡＲＯ", "lastName": "ＹＡＭＡＤＡ"}),
+            ("Maria", "Garcia", {"firstName": "Maria Elena", "lastName": "Garcia Lopez"}),
+            ("太郎", "山田", {"fullName": "山田　太郎"}),
+            ("太郎", "山田", {"firstName": "山田太郎", "lastName": ""}),
+        ):
+            with self.subTest(claims=claims):
+                self.assertTrue(identity_names_match(given, surname, claims))
+
+    def test_rejects_other_or_incomplete_names(self):
+        for given, surname, claims in (
+            ("太郎", "山田", {"firstName": "花子", "lastName": "山田"}),
+            ("太郎", "山田", {"firstName": "太郎"}),
+            ("", "山田", {"firstName": "", "lastName": "山田"}),
+            ("太郎", "山田", {}),
+            ("Taro", "Yamada", {"firstName": "Taro", "lastName": "Yamadas"}),
+            ("太郎", "山田", {"firstName": 1, "lastName": ["山田"]}),
+        ):
+            with self.subTest(claims=claims):
+                self.assertFalse(identity_names_match(given, surname, claims))
+
+
+class LinkedConfigurationTests(unittest.TestCase):
+    def test_route_c_settings_are_validated_without_affecting_other_routes(self):
+        self.assertEqual(linked_configuration_errors(config(**LINKED_SETTINGS)), [])
+        for change, error in (
+            ({"brew_linked_group_id": "not-a-group"}, "BREW_LINKED_GROUP_ID"),
+            ({"brew_linked_identity_group_id": LINKED_GROUP},
+             "BREW_LINKED_GROUP_ID and BREW_LINKED_IDENTITY_GROUP_ID must be separate groups"),
+            ({"brew_linked_attribute_set": "Brew Recovery"}, "BREW_LINKED_ATTRIBUTE_SET"),
+            ({"brew_linked_attribute_name": ""}, "BREW_LINKED_ATTRIBUTE_NAME"),
+            ({"brew_vid_authority": "https://verifier.example.test"}, "BREW_VID_AUTHORITY"),
+            ({"brew_vid_accepted_issuer": ""}, "BREW_VID_ACCEPTED_ISSUER"),
+            ({"brew_vid_credential_type": "Verified Identity"}, "BREW_VID_CREDENTIAL_TYPE"),
+            ({"brew_vid_callback_url": "http://callback.example.test/api/brew/vid/callback"}, "BREW_VID_CALLBACK_URL"),
+            ({"brew_vid_callback_url": "https://callback.example.test/api/brew/vid/callback?x=1"},
+             "BREW_VID_CALLBACK_URL"),
+            ({"brew_vid_callback_key": "short"}, "BREW_VID_CALLBACK_KEY"),
+            ({"brew_vid_face_check_threshold": 49}, "BREW_VID_FACE_CHECK_THRESHOLD"),
+        ):
+            with self.subTest(change=change):
+                self.assertIn(error, linked_configuration_errors(config(**{**LINKED_SETTINGS, **change})))
+        self.assertEqual(configuration_errors(config(**{**LINKED_SETTINGS, "brew_vid_callback_key": ""})), [])
+
+    def test_verified_id_wire_contract_without_network(self):
+        cfg = config(**LINKED_SETTINGS)
+        requests = []
+        real_client = httpx.Client
+
+        def respond(request):
+            requests.append(request)
+            if request.url.host == "login.microsoftonline.com":
+                return httpx.Response(200, json={"access_token": "test-vid-token", "expires_in": 3600})
+            if request.url.host == "verifiedid.did.msidentity.com":
+                return httpx.Response(201, json={"requestId": "0a1b2c3d-0000-4000-8000-000000000000",
+                                                 "url": "openid-vc://?request_uri=https://verifiedid.example.test/x",
+                                                 "expiry": int(time.time()) + 300,
+                                                 "qrCode": "data:image/png;base64,iVBORw0KGgo="})
+            return httpx.Response(200, json={"id": APPLICANT, "customSecurityAttributes": {
+                "BrewRecovery": {"@odata.type": "#microsoft.graph.customSecurityAttributeValue",
+                                 "LinkedIdentityObjectId": IDENTITY.upper()}}})
+
+        with patch("app.brew.gateway.httpx.Client",
+                   side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs)):
+            gateway = Gateway(cfg)
+            self.assertEqual(gateway.linked_identity(APPLICANT), IDENTITY)
+            presentation = gateway.create_presentation("state-value")
+            gateway.create_presentation("state-value-2")
+        self.assertEqual(presentation["request_id"], "0a1b2c3d-0000-4000-8000-000000000000")
+        lookup = next(request for request in requests if request.url.host == "graph.microsoft.com")
+        self.assertEqual(lookup.url.params["$select"], "id,customSecurityAttributes")
+        tokens = [request for request in requests if request.url.host == "login.microsoftonline.com"]
+        self.assertTrue(any(b"3db474b9-6a0c-4840-96ac-1fceb342124f%2F.default" in request.content for request in tokens))
+        self.assertEqual(sum(b"3db474b9" in request.content for request in tokens), 1)
+        issued = [request for request in requests if request.url.host == "verifiedid.did.msidentity.com"]
+        body = json.loads(issued[0].content)
+        self.assertEqual(body["authority"], "did:web:verifier.example.test")
+        self.assertEqual(body["callback"], {"url": LINKED_SETTINGS["brew_vid_callback_url"], "state": "state-value",
+                                            "headers": {"api-key": CALLBACK_KEY}})
+        credential = body["requestedCredentials"][0]
+        self.assertEqual((credential["type"], credential["acceptedIssuers"]),
+                         ("VerifiedIdentity", ["did:web:www.au10tix-vid.com"]))
+        self.assertEqual(credential["configuration"]["validation"]["faceCheck"],
+                         {"sourcePhotoClaimName": "photo", "matchConfidenceThreshold": 70})
+        self.assertFalse(credential["configuration"]["validation"]["allowRevoked"])
+        self.assertTrue(body["includeQRCode"])
+
+    def test_partner_name_and_photo_claim_follow_the_accepted_issuer(self):
+        for issuer, name, photo in (("did:web:www.au10tix-vid.com", "AU10TIX", "photo"),
+                                    ("did:web:identity.1kosmos.net", "1Kosmos", "photo"),
+                                    ("did:web:entra-global-payasyougo.us.did.idemia.io", "IDEMIA", "portrait"),
+                                    ("did:web:custom.example.test", "Verified ID", "photo")):
+            with self.subTest(issuer=issuer):
+                cfg = config(**{**LINKED_SETTINGS, "brew_vid_accepted_issuer": issuer})
+                self.assertEqual(idv_partner(cfg), (name, photo))
+                gateway = Gateway(cfg)
+                gateway._verified_id_cache = ("token", float("inf"))
+                sent = []
+                real_client = httpx.Client
+
+                def respond(request):
+                    sent.append(json.loads(request.content))
+                    return httpx.Response(201, json={"requestId": "0a1b2c3d-0000-4000-8000-000000000000",
+                                                     "url": "openid-vc://?request_uri=https://x.example.test/r",
+                                                     "expiry": int(time.time()) + 300})
+
+                with patch("app.brew.gateway.httpx.Client",
+                           side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs)):
+                    gateway.create_presentation("state")
+                credential = sent[0]["requestedCredentials"][0]
+                self.assertEqual(credential["acceptedIssuers"], [issuer])
+                self.assertEqual(credential["configuration"]["validation"]["faceCheck"]["sourcePhotoClaimName"], photo)
+
+    def test_invalid_verified_id_responses_are_provider_errors(self):
+        gateway = Gateway(config(**LINKED_SETTINGS))
+        gateway._verified_id_cache = ("token", float("inf"))
+        real_client = httpx.Client
+        for response in ({"requestId": "x", "url": "openid-vc://a", "expiry": 1},
+                         {"requestId": "0a1b2c3d-0000", "url": "https://evil.example.test", "expiry": 1},
+                         {"requestId": "0a1b2c3d-0000", "url": "openid-vc://a", "expiry": 1, "qrCode": "javascript:x"}):
+            with self.subTest(response=response), patch(
+                    "app.brew.gateway.httpx.Client",
+                    side_effect=lambda **kwargs: real_client(
+                        transport=httpx.MockTransport(lambda request: httpx.Response(201, json=response)), **kwargs)):
+                with self.assertRaises(ProviderError) as caught:
+                    gateway.create_presentation("state")
+                self.assertEqual(caught.exception.operation, "verified_id_request")
+        with patch.object(gateway, "_request", return_value={"customSecurityAttributes": {
+                "BrewRecovery": {"LinkedIdentityObjectId": "not-a-guid"}}}):
+            with self.assertRaises(ProviderError):
+                gateway.linked_identity(APPLICANT)
+        with patch.object(gateway, "_request", return_value={"customSecurityAttributes": None}):
+            self.assertIsNone(gateway.linked_identity(APPLICANT))
+
+
+class LinkedRouteTests(RouteFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.settings_patch.stop()
+        self.cfg = config(**LINKED_SETTINGS)
+        self.settings_patch = patch.object(routes, "settings", self.cfg)
+        self.settings_patch.start()
+        self.service = BrewService(self.engine, self.cfg, self.gateway)
+        self.gateway.linked_members = {APPLICANT}
+        self.payload = {**self.payload, "oid": IDENTITY, "iat": int(time.time())}
+
+    def start_session(self):
+        response = self.client.post("/api/brew/start", headers=self.headers,
+                                    json={"upn": PROFILE["userPrincipalName"], "given_name": "Test", "surname": "Applicant"})
+        self.assertEqual(response.json()["linked"]["status"], "available")
+
+    def sign_in(self):
+        with patch.object(routes, "_verify_token", return_value=self.payload):
+            return self.client.post("/api/brew/linked", json={},
+                                    headers={**self.headers, "Authorization": "Bearer identity-token"})
+
+    def callback(self, body, key=CALLBACK_KEY):
+        return self.client.post("/api/brew/vid/callback", json=body, headers={"api-key": key})
+
+    def test_linked_sign_in_then_callback_issues_the_tap(self):
+        self.start_session()
+        response = self.sign_in()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["linked"]["status"], "presenting")
+        state = self.gateway.presentation_calls[-1]
+        retrieved = {"requestId": "request-1-0000", "requestStatus": "request_retrieved", "state": state}
+        self.assertEqual(self.callback(retrieved, key="x" * 43).status_code, 401)
+        self.assertEqual(self.callback(retrieved).status_code, 200)
+        response = self.callback(verified_callback(state, "request-1-0000"))
+        self.assertEqual(response.status_code, 200)
+        for key, value in SECURITY_HEADERS.items():
+            self.assertEqual(response.headers[key], value)
+        session = self.client.get("/api/brew/session").json()
+        self.assertEqual(session["stage"], "approved")
+        self.assertEqual(session["tap"], TAP)
+        self.assertEqual(self.gateway.tap_targets, [APPLICANT])
+
+    def test_linked_sign_in_requires_browser_headers_session_and_bearer(self):
+        self.assertEqual(self.client.post("/api/brew/linked", json={}).status_code, 403)
+        self.assertEqual(self.sign_in().status_code, 401)
+        self.start_session()
+        self.assertEqual(self.client.post("/api/brew/linked", headers=self.headers, json={}).status_code, 401)
+        self.assertEqual(self.gateway.presentation_calls, [])
+
+    def test_callback_rejects_bad_bodies_and_is_absent_when_route_c_is_off(self):
+        headers = {"api-key": CALLBACK_KEY, "Content-Type": "application/json"}
+        oversized = self.client.post("/api/brew/vid/callback", content=b"x" * (routes.CALLBACK_MAX_BYTES + 1),
+                                     headers=headers)
+        self.assertEqual(oversized.status_code, 413)
+        for content in (b"[1]", b"{", "{\"state\": \"\u00e9\"".encode()):
+            self.assertEqual(self.client.post("/api/brew/vid/callback", content=content, headers=headers).status_code, 400)
+        self.assertEqual(self.callback({}).status_code, 200)
+        self.cfg.brew_linked_enabled = False
+        self.assertEqual(self.callback({}).status_code, 404)
 
 
 if __name__ == "__main__":

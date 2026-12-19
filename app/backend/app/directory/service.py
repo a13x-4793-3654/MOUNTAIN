@@ -20,7 +20,7 @@ from ..request_budget import BudgetExceeded, budget_scope, current_budget
 from .client import AgentError, DirectoryClient, PASSWORD_ATTRIBUTES, read_only_request, sanitize_result
 from .identity import DirectoryActor, GraphIdentity, canonical_sid
 from .native import NativeOperation, NativeOperationPage, REQUIRED_PROTOCOL_VERSION
-from .schema import approvals, audit, commands, reset_secrets
+from .schema import approvals, audit, commands, expire_cloud_recovery, reset_secrets
 from .schemas import (
     ApprovalPage, ApprovalProposal, ApprovalRequest, ApprovalReview, AttributePreview,
     ChangeOwnPassword, DirectoryStatus, Mutation, Operation, OperationPage, OwnUser, PasswordResetResult,
@@ -958,3 +958,4 @@ class DirectoryService:
                        .values(status="expired", completed_at=now, **REVIEW_CLEAR))
             cn.execute(update(approvals).where(approvals.c.review_expires_at <= now).values(**REVIEW_CLEAR))
             cn.execute(update(reset_secrets).where(reset_secrets.c.expires_at <= now).values(secret_enc=None))
+            expire_cloud_recovery(cn, now)

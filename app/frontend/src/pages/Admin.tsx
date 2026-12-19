@@ -73,6 +73,7 @@ import {
 } from "../util/format";
 import FormDialog, { FormField, FormValues } from "../components/FormDialog";
 import ConfirmDialog from "../components/ConfirmDialog";
+import EmergencyMonitor from "../components/EmergencyMonitor";
 
 const DENY_REASON_OPTIONS = [
   { value: "1", label: "総合的判断" },
@@ -835,7 +836,7 @@ export default function Admin() {
         ユーザー・ロール権限・コードマスタ（分類・区分）・着信拒否リスト・監査ログ・通知を管理できます。ユーザーと分類・区分は追加／編集／削除、着信拒否は申請→承認／却下・解除・編集、監査ログは検索と変更前後の確認ができます。
       </div>
 
-      <div className={s.toolbar}>
+      {tab !== "emergency-monitor" && <div className={s.toolbar}>
         <Button icon={<ArrowClockwise20Regular />} onClick={load} appearance="secondary">
           更新
         </Button>
@@ -859,9 +860,9 @@ export default function Admin() {
             style={{ width: 260 }}
           />
         )}
-      </div>
+      </div>}
 
-      {error && (
+      {error && tab !== "emergency-monitor" && (
         <MessageBar intent="error" style={{ marginBottom: 12 }}>
           <MessageBarBody>{error}</MessageBarBody>
         </MessageBar>
@@ -874,11 +875,14 @@ export default function Admin() {
         <Tab value="deny">着信拒否（{data?.deny_list.length ?? 0}）</Tab>
         <Tab value="audit">監査ログ（{data?.audit.length ?? 0}）</Tab>
         <Tab value="notifications">通知（{data?.notifications.length ?? 0}）</Tab>
+        <Tab value="emergency-monitor">緊急アカウント監視</Tab>
         {data?.mock_reset?.enabled && <Tab value="maintenance">メンテナンス</Tab>}
       </TabList>
 
       <div className={s.card}>
-        {loading && !data ? (
+        {tab === "emergency-monitor" ? (
+          <EmergencyMonitor />
+        ) : loading && !data ? (
           <div style={{ padding: 24 }}>
             <Spinner label="読み込み中…" />
           </div>

@@ -1939,7 +1939,7 @@ class DirectoryLifecycleTests(unittest.TestCase):
     def test_additive_postgresql_ddl_has_durable_constraints_and_encrypted_binary_fields(self):
         ddl = "\n".join(str(CreateTable(table).compile(dialect=postgresql.dialect()))
                         for table in metadata.sorted_tables)
-        self.assertEqual(len(metadata.tables), 4)
+        self.assertEqual(len(metadata.tables), 5)
         self.assertIn("proposal_enc BYTEA NOT NULL", ddl)
         self.assertIn("secret_enc BYTEA", ddl)
         self.assertIn("TIMESTAMP WITH TIME ZONE", ddl)

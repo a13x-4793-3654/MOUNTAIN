@@ -30,12 +30,15 @@ import BrewApprovals from "./pages/BrewApprovals";
 import Directory from "./pages/Directory";
 import AccountPassword from "./pages/AccountPassword";
 import DirectoryApprovals from "./pages/DirectoryApprovals";
+import BrewEnrollment from "./pages/BrewEnrollment";
+import Jit from "./pages/Jit";
 
 export default function App() {
   return (
     <Routes>
       <Route path="/brew" element={<BrewSupport />} />
       <Route path="/brew/approvals" element={<BrewApprovals />} />
+      <Route path="/brew/enrollment" element={<BrewEnrollment />} />
       <Route path="/*" element={<ProtectedApp />} />
     </Routes>
   );
@@ -72,6 +75,7 @@ function ProtectedApp() {
         <Route path="/directory" element={<RequireScreen directoryAccess><Directory /></RequireScreen>} />
         <Route path="/directory/approvals" element={<RequireScreen directoryAccess><DirectoryApprovals /></RequireScreen>} />
         <Route path="/account/password" element={<RequireScreen activeOnly><AccountPassword /></RequireScreen>} />
+        <Route path="/jit" element={<Jit />} />
       </Routes>
       </Layout>
     </AuthGate>

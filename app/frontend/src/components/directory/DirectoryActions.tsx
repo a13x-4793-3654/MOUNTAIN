@@ -7,6 +7,7 @@ import { DirectoryEdit, UserDetail } from "../../api/directory";
 import { validateEdit } from "../../api/directoryValidation";
 import { useDirectoryStyles } from "./DirectoryStyles";
 import { Link } from "react-router-dom";
+import { CloudRecoveryActions } from "./CloudRecoveryActions";
 
 export function DirectoryActions({ user, disabled, ownUserId, onSubmit }: {
   user: UserDetail; disabled: boolean; ownUserId: string | null; onSubmit: (edit: DirectoryEdit) => void;
@@ -14,6 +15,7 @@ export function DirectoryActions({ user, disabled, ownUserId, onSubmit }: {
   const s = useDirectoryStyles();
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [cloudEnabled, setCloudEnabled] = useState<boolean | null>(null);
   useEffect(() => {
     if (disabled) { setPasswordOpen(false); setRenameOpen(false); }
   }, [disabled]);
@@ -22,12 +24,13 @@ export function DirectoryActions({ user, disabled, ownUserId, onSubmit }: {
     <p className={s.muted}>既存のパスワードは取得できません。名前・移動先 DN・パスワードは汎用属性更新とは別の操作です。</p>
     <p className={s.muted}>これらの専用操作の権限は AD が実行時に確認します。属性の書き込み権限だけでは判定しません。</p>
     <div className={s.row}>
-      <Button disabled={disabled || !ownUserId || ownUserId === user.id} onClick={() => setPasswordOpen(true)}>AD パスワードをリセット</Button>
+      {cloudEnabled !== true && <Button disabled={disabled || cloudEnabled !== false || !ownUserId || ownUserId === user.id} onClick={() => setPasswordOpen(true)}>AD パスワードをリセット</Button>}
       <Button disabled={disabled} onClick={() => setRenameOpen(true)}>名前変更・移動</Button>
     </div>
     {(!ownUserId || ownUserId === user.id) && <p>{ownUserId ? "自分のアカウントは代理リセットできません。" : "本人 AD アカウントを照合できないため、代理リセットは無効です。"}
       <Link to="/account/password">自分の AD パスワード変更へ</Link></p>}
-    <PasswordDialog open={passwordOpen} user={user} disabled={disabled || !ownUserId || ownUserId === user.id} close={() => setPasswordOpen(false)} onSubmit={onSubmit} />
+    <PasswordDialog open={passwordOpen} user={user} disabled={disabled || cloudEnabled !== false || !ownUserId || ownUserId === user.id} close={() => setPasswordOpen(false)} onSubmit={onSubmit} />
+    <CloudRecoveryActions key={user.id} user={user} disabled={disabled} onModeChange={setCloudEnabled} />
     <RenameDialog open={renameOpen} user={user} disabled={disabled} close={() => setRenameOpen(false)} onSubmit={onSubmit} />
   </section>;
 }

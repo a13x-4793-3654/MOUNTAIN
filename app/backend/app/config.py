@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     entra_auto_provision: bool = True
     # Brew is independent of MOUNTAIN users, roles and login-group provisioning.
     brew_enabled: bool = False
+    # Enables the preparation portal only, never KYC, Face Check or automatic TAP.
+    brew_enrollment_enabled: bool = False
     brew_allow_shared_auth_app: bool = False
     brew_graph_client_id: str = ""
     brew_graph_client_secret: str = ""
@@ -47,6 +49,19 @@ class Settings(BaseSettings):
     brew_freepbx_prefix: str = ""
     brew_freepbx_default_caller_id: str = "Brew"
     brew_freepbx_verify_tls: bool = True
+    # Route C: a business account linked to a separate identity account whose names match
+    # the identity document. Off unless every setting below is valid.
+    brew_linked_enabled: bool = False
+    brew_linked_group_id: str = ""
+    brew_linked_identity_group_id: str = ""
+    brew_linked_attribute_set: str = "BrewRecovery"
+    brew_linked_attribute_name: str = "LinkedIdentityObjectId"
+    brew_vid_authority: str = ""
+    brew_vid_callback_url: str = ""
+    brew_vid_callback_key: str = ""
+    brew_vid_accepted_issuer: str = "did:web:www.au10tix-vid.com"
+    brew_vid_credential_type: str = "VerifiedIdentity"
+    brew_vid_face_check_threshold: int = 70
     brew_tap_minutes: int = 10
     # Authenticated AD administration uses a separate, mutually authenticated Windows service.
     directory_admin_enabled: bool = False
@@ -60,6 +75,34 @@ class Settings(BaseSettings):
     directory_approval_ttl_seconds: int = 86400
     directory_review_ttl_seconds: int = 300
     directory_password_reveal_ttl_seconds: int = 900
+    directory_cloud_recovery_enabled: bool = False
+    directory_cloud_writeback_confirmed: bool = False
+    directory_cloud_target_group_id: str = ""
+    directory_cloud_protected_user_ids: str = ""
+    directory_cloud_tap_minutes: int = 60
+    # Enables monitor schema/admin status only; collection runs in a separate worker.
+    emergency_monitor_enabled: bool = False
+    # ---- JIT: just-in-time elevation of Entra directory roles (off by default) ----
+    # The API records definitions/requests/approvals with passkey step-up evidence; only the
+    # separate jit-worker (JIT_WORKER_*) holds the role-management credential.
+    jit_enabled: bool = False
+    # Conditional Access authentication context (c1..c99) that requires passkey re-authentication.
+    jit_auth_context: str = "c1"
+    # Entra group whose members manage definitions, see the audit trail and force-revoke.
+    jit_admin_group_id: str = ""
+    # Members of this group can never request (in addition to per-definition exclusions).
+    jit_excluded_group_id: str = ""
+    # Object IDs never elevated or touched (emergency access accounts), comma separated.
+    jit_protected_user_ids: str = ""
+    jit_max_minutes: int = 480
+    jit_approval_timeout_minutes: int = 60
+    jit_step_up_max_age_seconds: int = 600
+    # Read/mail credential of the API (defaults to the Brew Graph application). Never role management.
+    jit_graph_client_id: str = ""
+    jit_graph_client_secret: str = ""
+    jit_mail_from: str = ""
+    jit_notify_email_to: str = ""
+    jit_notify_teams_email_to: str = ""
     # dev モードで操作者として扱う既定ユーザー（seedの管理者）。
     dev_user_id: str = "00000000-0000-0000-0000-000000000001"
 

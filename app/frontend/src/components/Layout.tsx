@@ -5,7 +5,7 @@ import { useMsal } from "@azure/msal-react";
 import Logo from "./Logo";
 import SoftphoneHost from "./SoftphoneHost";
 import { useAuth } from "../auth/AuthContext";
-import { getRuntimeConfig } from "../auth/runtimeConfig";
+import { getRuntimeConfig, isBrewEnrollmentEnabled, isJitEnabled } from "../auth/runtimeConfig";
 import {
   Home20Regular,
   DocumentBulletList20Regular,
@@ -21,6 +21,7 @@ import {
   Notepad20Regular,
   Settings20Regular,
   Print20Regular,
+  ShieldKeyhole20Regular,
 } from "@fluentui/react-icons";
 
 const useStyles = makeStyles({
@@ -90,6 +91,7 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForegroundDisabled,
     cursor: "default",
   },
+  enrollmentLink: { textDecorationLine: "none" },
   content: {
     overflow: "auto",
     minHeight: 0,
@@ -106,6 +108,7 @@ interface NavDef {
   adminOnly?: boolean; // 管理者のみ表示
   directoryAccess?: boolean;
   activeOnly?: boolean;
+  jitOnly?: boolean; // JIT が有効なときだけ表示（申請可否はページ側で判定）
 }
 
 const NAV: NavDef[] = [
@@ -127,6 +130,7 @@ const NAV: NavDef[] = [
   { key: "directory", label: "Active Directory", icon: <Person20Regular />, to: "/directory", directoryAccess: true },
   { key: "directoryApprovals", label: "AD 変更申請・承認", icon: <ClipboardTaskListLtr20Regular />, to: "/directory/approvals", directoryAccess: true },
   { key: "ownPassword", label: "自分の AD パスワード", icon: <Person20Regular />, to: "/account/password", activeOnly: true },
+  { key: "jit", label: "特権ロール (JIT)", icon: <ShieldKeyhole20Regular />, to: "/jit", jitOnly: true },
 ];
 
 export default function Layout({ children }: { children: ReactNode }) {
@@ -140,6 +144,7 @@ export default function Layout({ children }: { children: ReactNode }) {
     // users.status: 0 = active, 1 = suspended, 2 = retired.
     if (n.directoryAccess) return me?.status === 0 && (!!me.is_admin || (me.roles?.includes("directory_operator") ?? false));
     if (n.activeOnly) return me?.status === 0;
+    if (n.jitOnly) return me?.status === 0 && isJitEnabled();
     if (n.adminOnly) return !!me?.is_admin;
     if (!n.perm) return true;
     return can(n.perm);
@@ -174,6 +179,11 @@ export default function Layout({ children }: { children: ReactNode }) {
             </div>
           );
         })}
+        {isBrewEnrollmentEnabled() && (
+          <a className={`${s.navItem} ${s.enrollmentLink}`} href="/brew/enrollment">
+            <Person20Regular /><Text>Brew 本人確認の事前準備</Text>
+          </a>
+        )}
       </nav>
       <main className={s.content}>{children}</main>
       <SoftphoneHost />

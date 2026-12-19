@@ -1,5 +1,6 @@
 // MOUNTAIN API クライアント（同一オリジンの /api を呼ぶ。開発時は Vite プロキシ経由）
 import { acquireApiToken } from "../auth/token";
+import { throwIfSignInRequired } from "../auth/session";
 
 // 認証が有効ならアクセストークンを Authorization ヘッダに付与する。
 async function authHeaders(
@@ -17,7 +18,16 @@ export async function authenticatedFetch(
   const headers = new Headers(init.headers);
   const authenticated = await authHeaders({});
   for (const [name, value] of Object.entries(authenticated)) headers.set(name, value);
-  return fetch(url, { ...init, headers });
+  return checkedFetch(url, { ...init, headers });
+}
+
+async function checkedFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const response = await fetch(input, init);
+  throwIfSignInRequired(response);
+  return response;
 }
 
 export interface ContractListItem {
@@ -171,9 +181,9 @@ export interface ContractDetail {
   files: ContractFile[];
 }
 
-export async function getJson<T>(url: string): Promise<T> {
+export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const headers = await authHeaders({ Accept: "application/json" });
-  const res = await fetch(url, { headers });
+  const res = await checkedFetch(url, { headers, signal });
   if (!res.ok) {
     throw new Error(`API ${res.status}: ${url}`);
   }
@@ -189,7 +199,7 @@ export async function sendJson<T>(
     "Content-Type": "application/json",
     Accept: "application/json",
   });
-  const res = await fetch(url, {
+  const res = await checkedFetch(url, {
     method,
     headers,
     body: body != null ? JSON.stringify(body) : undefined,
@@ -224,7 +234,7 @@ export function fetchContracts(params: {
 /** 認証付きで Blob を取得し、ブラウザのダウンロードを起動する。 */
 async function downloadBlob(url: string, fallbackName: string): Promise<void> {
   const headers = await authHeaders({});
-  const res = await fetch(url, { headers });
+  const res = await checkedFetch(url, { headers });
   if (!res.ok) throw new Error(`API ${res.status}`);
   const blob = await res.blob();
   const cd = res.headers.get("Content-Disposition") || "";
@@ -345,7 +355,7 @@ export async function uploadDocTemplate(
   fd.append("file", file);
   fd.append("name", name);
   fd.append("description", description);
-  const res = await fetch("/api/doc-templates", { method: "POST", headers, body: fd });
+  const res = await checkedFetch("/api/doc-templates", { method: "POST", headers, body: fd });
   if (!res.ok) {
     let msg = `API ${res.status}`;
     try {
@@ -776,7 +786,7 @@ export async function uploadAnnouncementAudio(
   const headers = await authHeaders({ Accept: "application/json" });
   const fd = new FormData();
   fd.append("file", file);
-  const res = await fetch(`/api/cti/announcements/${key}/audio`, {
+  const res = await checkedFetch(`/api/cti/announcements/${key}/audio`, {
     method: "POST",
     headers,
     body: fd,
@@ -1876,7 +1886,7 @@ export async function uploadContractFile(
   fd.append("file", file);
   if (tagText) fd.append("tag_text", tagText);
   fd.append("is_password_protected", isProtected ? "true" : "false");
-  const res = await fetch(`/api/contracts/${contractId}/files/upload`, {
+  const res = await checkedFetch(`/api/contracts/${contractId}/files/upload`, {
     method: "POST",
     headers,
     body: fd,
@@ -1899,7 +1909,7 @@ export async function uploadFileContent(fileId: string, file: File): Promise<{ o
   const headers = await authHeaders({ Accept: "application/json" });
   const fd = new FormData();
   fd.append("file", file);
-  const res = await fetch(`/api/files/${fileId}/content`, {
+  const res = await checkedFetch(`/api/files/${fileId}/content`, {
     method: "POST",
     headers,
     body: fd,
@@ -1920,7 +1930,7 @@ export async function uploadFileContent(fileId: string, file: File): Promise<{ o
 /** プレビュー用に、認証付きで実体を取得して Blob を返す。 */
 export async function fetchFileBlob(fileId: string): Promise<Blob> {
   const headers = await authHeaders({});
-  const res = await fetch(`/api/files/${fileId}/content`, { headers });
+  const res = await checkedFetch(`/api/files/${fileId}/content`, { headers });
   if (!res.ok) {
     let msg = `API ${res.status}`;
     try {

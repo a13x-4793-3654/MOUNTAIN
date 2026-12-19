@@ -1,0 +1,45 @@
+services:
+  # JIT（特権ロールの一時付与）ワーカー。ディレクトリロールを変更できる唯一の資格情報を保持する。
+  # 公開ポートなし。既存の `docker compose up -d` では起動せず、このファイルとプロファイルの指定が必要。
+  jit-worker:
+    profiles: ["jit-worker"]
+    image: ${JIT_WORKER_IMAGE:-mountain-jit-worker:local}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.jit
+    command: ["python", "-m", "app.jit.worker"]
+    user: "${JIT_WORKER_UID:-65531}:${JIT_WORKER_GID:-65531}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      JIT_WORKER_ENABLED: ${JIT_WORKER_ENABLED:-False}
+      JIT_WORKER_ENVIRONMENT: ${JIT_WORKER_ENVIRONMENT:-disabled}
+      JIT_WORKER_DATABASE_URL: ${JIT_WORKER_DATABASE_URL:-}
+      JIT_WORKER_TENANT_ID: ${ENTRA_TENANT_ID:-}
+      JIT_WORKER_CLIENT_ID: ${JIT_WORKER_CLIENT_ID:-}
+      JIT_WORKER_CERTIFICATE_PATH: /run/jit-credentials/client.cert.pem
+      JIT_WORKER_PRIVATE_KEY_PATH: /run/jit-credentials/client.key.pem
+      JIT_WORKER_ATTESTATION_KEY_PATH: /run/jit-credentials/attestation.key
+      JIT_WORKER_API_CLIENT_ID: ${ENTRA_API_CLIENT_ID:-}
+      JIT_WORKER_SPA_CLIENT_ID: ${ENTRA_SPA_CLIENT_ID:-}
+      JIT_WORKER_AUTH_CONTEXT: ${JIT_AUTH_CONTEXT:-c1}
+      JIT_WORKER_ADMIN_GROUP_ID: ${JIT_ADMIN_GROUP_ID:-}
+      JIT_WORKER_EXCLUDED_GROUP_ID: ${JIT_EXCLUDED_GROUP_ID:-}
+      JIT_WORKER_PROTECTED_USER_IDS: ${JIT_PROTECTED_USER_IDS:-}
+      JIT_WORKER_MAX_MINUTES: ${JIT_MAX_MINUTES:-480}
+      JIT_WORKER_APPROVAL_TIMEOUT_MINUTES: ${JIT_APPROVAL_TIMEOUT_MINUTES:-60}
+      JIT_WORKER_STEP_UP_MAX_AGE_SECONDS: ${JIT_STEP_UP_MAX_AGE_SECONDS:-600}
+      JIT_WORKER_RECENT_AUTH_HOURS: ${JIT_RECENT_AUTH_HOURS:-24}
+    volumes:
+      - type: bind
+        source: ${JIT_WORKER_HOST_CREDENTIALS_DIR:-/etc/mountain-jit-worker/credentials}
+        target: /run/jit-credentials
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
